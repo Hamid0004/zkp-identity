@@ -11,6 +11,22 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
+  # Host-side Rust tests (SOD/MRZ/circuit). Separate job so a slow/failed test run is
+  # visible without hiding the APK build result. Tests live in passport_security.rs,
+  # mrz.rs, device_tier.rs, offline_identity.rs.
+  rust-tests:
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout Code
+      uses: actions/checkout@v6
+    - name: Set up Rust Toolchain (honours rust-toolchain.toml)
+      uses: dtolnay/rust-toolchain@nightly
+      with:
+        components: rust-src
+    - name: cargo test (host, release for Plonky2 speed)
+      working-directory: ./Zkp-App/android/rust
+      run: cargo test --release --lib -- --test-threads=2
+
   build:
     runs-on: ubuntu-latest
 
