@@ -63,10 +63,6 @@ class PassportEngine(
         const val SIM_NATIONALITY     = "PAK"
         const val SIM_DOB             = "950101"   // 1995-01-01
         const val SIM_EXPIRY          = "300101"   // 2030-01-01
-        // TD3 MRZ — 88 chars exactly, safe for BER-TLV single-byte length
-        const val SIM_MRZ =
-            "P<PAK${SIM_LAST_NAME}<<${SIM_FIRST_NAME}<<<<<<<<<<<<<<<<<<<<<<<<<" +
-            "${SIM_DOCUMENT_NUMBER}PAK${SIM_DOB}M${SIM_EXPIRY}<<<<<<<<<<<<<<<4"
 
         fun ensureBouncyCastle() {
             if (bcProviderInstalled.compareAndSet(false, true)) {
@@ -297,21 +293,26 @@ class PassportEngine(
         }
         canvas.drawText("SIMULATION", 150f, 378f, subPaint)
 
-        // [FIX 5] Use SIM_MRZ constant — stays in sync with Rust v5.1 hardcoded sim values
-        val fakeDg1Bytes = buildDg1Bytes(SIM_MRZ)
-        val fakeSodBytes = buildSimulatedSod(fakeDg1Bytes)
+        // Single source of truth: fetch canonical DG1/SOD fixture from Rust (debug-only JNI).
+        val simJson = SecurityGate.fetchSimulatedPassportJson()
+            ?: throw IllegalStateException(
+                "Simulated passport fixture unavailable (requires debug Rust library)"
+            )
+        val simObj = org.json.JSONObject(simJson)
+        val fakeDg1Bytes = simObj.getString("dg1_hex").hexToByteArray()
+        val fakeSodBytes = simObj.getString("sod_hex").hexToByteArray()
 
         state = PassportState.DONE
 
         val data = PassportData(
-            firstName      = SIM_FIRST_NAME,       // [FIX 5] synced with Rust
+            firstName      = SIM_FIRST_NAME,       // UI display label (Rust parses DG1 directly)
             lastName       = SIM_LAST_NAME,
             gender         = "M",
             documentNumber = SIM_DOCUMENT_NUMBER,
             dateOfBirth    = SIM_DOB,
             expiryDate     = SIM_EXPIRY,
             nationality    = SIM_NATIONALITY,       // [FIX GAP 1] explicit, not default
-            mrzLine        = SIM_MRZ,               // [FIX 8] Rust mrz_line field
+            mrzLine        = "",                    // DG1 from Rust fixture is authoritative
             dsCertHex      = null,                  // sim has no real DS cert
             facePhoto      = bmp,
             dg1Raw         = fakeDg1Bytes,
@@ -355,50 +356,13 @@ class PassportEngine(
         }
     }
 
-    /**
-     * ICAO 9303 DG1 format — BER-TLV encoding
-     * Tag 0x61 (DG1) wraps Tag 0x5F1F (MRZ data)
-     *
-     * [FIX 6] Proper BER-TLV length encoding — handles > 127 bytes correctly
-     * Single-byte: len <= 127 → [len]
-     * Two-byte:    len <= 255 → [0x81, len]
-     * TD3 MRZ = 88 bytes → always single-byte safe, but defensive coding matters
-     */
-    private fun buildDg1Bytes(mrz: String): ByteArray {
-        val mrzBytes = mrz.toByteArray(Charsets.UTF_8)
-
-        // Inner TLV: 0x5F 0x1F + length + mrzBytes
-        val innerLen   = mrzBytes.size
-        val innerLenBytes = berLength(innerLen)
-        val innerTlv  = byteArrayOf(0x5F.toByte(), 0x1F.toByte()) + innerLenBytes + mrzBytes
-
-        // Outer TLV: 0x61 + length + innerTlv
-        val outerLenBytes = berLength(innerTlv.size)
-        return byteArrayOf(0x61.toByte()) + outerLenBytes + innerTlv
-    }
-
-    /** BER-TLV definite short/long length encoding */
-    private fun berLength(len: Int): ByteArray = when {
-        len <= 127  -> byteArrayOf(len.toByte())
-        len <= 255  -> byteArrayOf(0x81.toByte(), len.toByte())
-        else        -> byteArrayOf(
-            0x82.toByte(),
-            (len shr 8).toByte(),
-            (len and 0xFF).toByte()
-        )
-    }
-
-    /**
-     * Simulated SOD — embeds real SHA-256(dg1Bytes)
-     * passport_security.rs verify_sod_integrity() will PASS
-     *
-     * Format: SOD tag (0x77) + BER length + OCTET STRING (0x04) + hash
-     */
-    private fun buildSimulatedSod(dg1Bytes: ByteArray): ByteArray {
-        val hash    = java.security.MessageDigest.getInstance("SHA-256").digest(dg1Bytes)
-        val inner   = byteArrayOf(0x04.toByte(), hash.size.toByte()) + hash
-        val lenBytes = berLength(inner.size)
-        return byteArrayOf(0x77.toByte()) + lenBytes + inner
+    /** Hex string → ByteArray */
+    private fun String.hexToByteArray(): ByteArray {
+        val clean = trim()
+        require(clean.length % 2 == 0) { "Invalid hex length: ${clean.length}" }
+        return ByteArray(clean.length / 2) { i ->
+            clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+        }
     }
 
     /** ByteArray → lowercase hex string */
