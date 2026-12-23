@@ -106,6 +106,9 @@ object SecurityGate {
     ): String
     // Simulated + explicit claim + domain — for dev/demo flows
 
+    private external fun getSimulatedPassportJson(): String
+    // Debug-only: returns {"dg1_hex": "...", "sod_hex": "..."} from Rust fixture
+
     // ── Result Types ──────────────────────────────────────────────────────────
 
     sealed class ProofResult {
@@ -230,6 +233,21 @@ object SecurityGate {
                 Log.e(TAG, "❌ Rust error in generateClaimProof", e)
                 ProofResult.Failure(e.message ?: "Unknown Rust error")
             }
+        }
+    }
+
+    // ── Simulation Fixture API (debug-only single source from Rust) ──────────
+
+    fun fetchSimulatedPassportJson(): String? {
+        if (!isLibraryLoaded || !BuildConfig.DEBUG) return null
+        return try {
+            getSimulatedPassportJson()
+        } catch (e: UnsatisfiedLinkError) {
+            Log.w(TAG, "Simulated passport fixture unavailable (release Rust lib): ${e.message}")
+            null
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to fetch simulated passport fixture", e)
+            null
         }
     }
 

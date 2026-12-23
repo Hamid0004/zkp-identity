@@ -1008,6 +1008,22 @@ fn init_logger() {
     let dom = env.get_string(&d).map(|j| j.into()).ok();
     handle_req(&mut env, Some(p), false, Some(cl), dom)
 }
+#[cfg(any(debug_assertions, test))]
+fn simulated_passport_json() -> String {
+    let pd = get_simulated_passport(None, None);
+    serde_json::json!({
+        "dg1_hex": pd.dg1_hex,
+        "sod_hex": pd.sod_hex,
+    })
+    .to_string()
+}
+
+#[cfg(debug_assertions)]
+#[no_mangle] pub extern "system" fn Java_com_example_zkpapp_SecurityGate_getSimulatedPassportJson(mut env: JNIEnv, _c: JClass) -> jstring {
+    init_logger();
+    safe_new_string(&mut env, simulated_passport_json())
+}
+
 #[cfg(debug_assertions)]
 #[no_mangle] pub extern "system" fn Java_com_example_zkpapp_SecurityGate_generateSimulatedClaimProof(mut env: JNIEnv, _c: JClass, c: JString, d: JString) -> jstring {
     init_logger();
@@ -2008,6 +2024,23 @@ mod c1_tests {
         let l2 = MRZ_FIXTURE_L2;
         assert!(mrz::parse_td3(l1_short.as_bytes(), l2.as_bytes()).is_err(), "43-char line must fail");
         assert!(mrz::parse_td3(l1_long.as_bytes(), l2.as_bytes()).is_err(), "45-char line must fail");
+    }
+
+    #[test]
+    fn simulated_passport_json_matches_fixture_and_stays_placeholder_tier() {
+        let raw = simulated_passport_json();
+        let v: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON");
+        let expected = get_simulated_passport(None, None);
+        let dg1_hex = v.get("dg1_hex").and_then(|x| x.as_str()).expect("dg1_hex string");
+        let sod_hex = v.get("sod_hex").and_then(|x| x.as_str()).expect("sod_hex string");
+        assert_eq!(dg1_hex, expected.dg1_hex);
+        assert_eq!(sod_hex, expected.sod_hex);
+
+        let dg1 = hex::decode(dg1_hex).expect("valid dg1 hex");
+        let sod = hex::decode(sod_hex).expect("valid sod hex");
+        let info = sod::parse_sod(&sod).expect("CMS parse");
+        assert_eq!(info.dg_hash(1), Some(sha256_hash(&dg1).as_slice()));
+        assert!(sod::verify_ds_signature(&info).is_err(), "placeholder sig must still fail verify");
     }
 
     #[test]
