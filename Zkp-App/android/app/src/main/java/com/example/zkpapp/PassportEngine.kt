@@ -156,7 +156,7 @@ class PassportEngine(
 
             // [FIX 3] Extract nationality from DG1 — not hardcoded "PK"
             // JMRTD returns ISO 3166-1 alpha-3 e.g. "PAK", "GBR", "DEU"
-            val nationality = info.nationality?.trim()?.uppercase() ?: "PAK"
+            val nationality = info.nationality?.trim()?.uppercase()?.takeIf { it.isNotEmpty() } ?: ""
 
             // [FIX 8] Capture raw MRZ string for Rust mrz_line field
             // JMRTD MrzInfo.toString() returns the full MRZ lines joined

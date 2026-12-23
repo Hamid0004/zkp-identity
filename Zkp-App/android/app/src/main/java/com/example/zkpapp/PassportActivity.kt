@@ -391,7 +391,7 @@ class PassportActivity : AppCompatActivity() {
                         context     = this,
                         cipher      = encCipher,
                         secret      = data.dg1SecretHex,
-                        country     = data.nationality.ifEmpty { "PAK" },
+                        country     = data.nationality,
                         docNumber   = data.documentNumber,
                         fName       = data.firstName,
                         lName       = data.lastName,
@@ -430,7 +430,7 @@ class PassportActivity : AppCompatActivity() {
     private fun saveIdentityRamOnly(data: PassportData) {
         IdentityStorage.saveIdentity(
             secret      = data.dg1SecretHex,
-            country     = data.nationality.ifEmpty { "PAK" },
+            country     = data.nationality,
             docNumber   = data.documentNumber,
             fName       = data.firstName,
             lName       = data.lastName,
@@ -551,6 +551,7 @@ class PassportActivity : AppCompatActivity() {
 
     // Nationality flag + name lookup
     private fun nationalityDisplay(code: String): String {
+        if (code.isBlank()) return "🌐 UNKNOWN"
         val map = mapOf(
             "PAK" to "🇵🇰 PAKISTAN",  "USA" to "🇺🇸 USA",
             "GBR" to "🇬🇧 UK",        "ARE" to "🇦🇪 UAE",

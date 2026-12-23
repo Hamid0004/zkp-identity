@@ -56,7 +56,7 @@ data class PassportData(
     val documentNumber: String,
     val dateOfBirth:    String,
     val expiryDate:     String,
-    val nationality:    String  = "PAK",  // ISO 3166-1 alpha-3 — matches Rust
+    val nationality:    String  = "",     // ISO 3166-1 alpha-3 — empty if unknown
     val mrzLine:        String  = "",
 
     // ── Optional NFC crypto fields ────────────────────────────────────────────
