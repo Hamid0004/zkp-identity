@@ -24,7 +24,7 @@ import kotlin.concurrent.thread
 object IdentityStorage {
 
     private const val TAG               = "IdentityStorage"
-    private const val DEFAULT_COUNTRY   = "PK"
+    private const val DEFAULT_COUNTRY   = ""
     private const val MIN_SECRET_LENGTH = 8
     private const val KEYSTORE_ALIAS    = "ZKAuthDeviceKey_v1"
     private const val ANDROID_KEYSTORE  = "AndroidKeyStore"
@@ -166,14 +166,16 @@ object IdentityStorage {
                 Log.d(TAG, "🔐 SOD encrypted to disk (${sodEnc.size}B)")
             }
 
-            editor.putString(KEY_FIRST_NAME,  fName)
-            editor.putString(KEY_LAST_NAME,   lName)
-            editor.putString(KEY_DOC_NUMBER,  docNumber)
-            editor.putString(KEY_NATIONALITY, nationality)
-            editor.putString(KEY_DOB,         dob)
-            editor.putString(KEY_EXPIRY,      expiry)
-            editor.putString(KEY_MRZ,         mrz)
-            editor.putString(KEY_COUNTRY,     country)
+            // [T-A6b] Persist only DG1 + SOD + domain/version (Rust derives all attributes from DG1).
+            // Remove any legacy mirror keys from older installs.
+            editor.remove(KEY_FIRST_NAME)
+            editor.remove(KEY_LAST_NAME)
+            editor.remove(KEY_DOC_NUMBER)
+            editor.remove(KEY_NATIONALITY)
+            editor.remove(KEY_DOB)
+            editor.remove(KEY_EXPIRY)
+            editor.remove(KEY_MRZ)
+            editor.remove(KEY_COUNTRY)
             editor.putString(KEY_DOMAIN,      domain ?: verifierDomain ?: "")
             editor.putLong(KEY_IDENTITY_VER,  identityVersion)
             editor.apply()
@@ -207,14 +209,6 @@ object IdentityStorage {
                 bytesToHex(sodCipher.doFinal(Base64.decode(sodEncB64, Base64.NO_WRAP)))
             } else null
 
-            val fName   = prefs.getString(KEY_FIRST_NAME,  "") ?: ""
-            val lName   = prefs.getString(KEY_LAST_NAME,   "") ?: ""
-            val docNum  = prefs.getString(KEY_DOC_NUMBER,  "") ?: ""
-            val nat     = prefs.getString(KEY_NATIONALITY, "") ?: ""
-            val dob     = prefs.getString(KEY_DOB,         "") ?: ""
-            val expiry  = prefs.getString(KEY_EXPIRY,      "") ?: ""
-            val mrz     = prefs.getString(KEY_MRZ,         "") ?: ""
-            val country = prefs.getString(KEY_COUNTRY, DEFAULT_COUNTRY) ?: DEFAULT_COUNTRY
             val domain  = prefs.getString(KEY_DOMAIN,      null)
 
             val secret = if (restoredDg1 != null) {
@@ -225,10 +219,15 @@ object IdentityStorage {
                 Log.e(TAG, "❌ loadFromDisk: DG1 missing"); return false
             }
 
-            saveIdentity(secret, country, docNum, fName, lName, nat,
-                         dob, expiry, restoredDg1, restoredSod ?: "", mrz, domain = domain)
+            saveIdentity(
+                secret  = secret,
+                country = DEFAULT_COUNTRY,
+                dg1     = restoredDg1,
+                sod     = restoredSod ?: "",
+                domain  = domain
+            )
 
-            Log.i(TAG, "✅ Identity restored from disk | doc=${docNum.take(4)}***")
+            Log.i(TAG, "✅ Identity restored from disk | dg1=${restoredDg1.length / 2}B sod=${(restoredSod?.length ?: 0) / 2}B")
             true
         } catch (e: Exception) {
             Log.e(TAG, "❌ loadFromDisk failed: ${e.message}"); false
