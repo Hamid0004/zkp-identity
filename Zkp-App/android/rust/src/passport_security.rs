@@ -956,6 +956,46 @@ pub fn prove_passport(mut data: PassportData) -> Result<PassportProofResult> {
 // Helpers
 fn sha256_hash(data: &[u8]) -> Vec<u8> { let mut h = Sha256::new(); h.update(data); h.finalize().to_vec() }
 
+/// Single timed run of the real `generate_zk_proof` path (inner + recursive + verify)
+/// using the simulated `is_adult` fixture. Does not alter any circuit or proof format.
+#[allow(dead_code)]
+pub(crate) struct PassportProofBenchSample {
+    pub total_ms: u64,
+    pub serialized_proof_bytes: usize,
+    pub inner_degree_rows: usize,
+    pub outer_degree_rows: usize,
+}
+
+#[allow(dead_code)]
+pub(crate) fn bench_passport_proof_once() -> Result<PassportProofBenchSample> {
+    let data = get_simulated_passport(Some("is_adult".into()), Some("bench.local".into()));
+    let dg1_bytes = hex::decode(&data.dg1_hex)?;
+    let dg1_hash = sha256_hash(&dg1_bytes);
+    let (mrz_l1, mrz_l2) = mrz::extract_mrz_from_dg1(&dg1_bytes)?;
+    let mrz_parsed = mrz::parse_td3(&mrz_l1, &mrz_l2)?;
+    let device_rng = hex::decode(data.device_rng_hex.as_deref().ok_or_else(|| anyhow!("missing device_rng_hex"))?)?;
+    let device_pubkey = validate_device_pubkey(&data)?;
+    let tree = build_merkle_tree(
+        &mrz_parsed.surname,
+        &mrz_parsed.given_names,
+        &mrz_parsed.document_number,
+        &mrz_parsed.date_of_birth,
+        &mrz_parsed.nationality,
+        &device_rng,
+    );
+    let nullifier = generate_domain_nullifier(&dg1_hash, "bench.local");
+    let circuits = get_circuits();
+    let inner_degree_rows = circuits.inner.data.common.degree();
+    let outer_degree_rows = circuits.outer.data.common.degree();
+    let (out, total_ms) = generate_zk_proof(&tree, &ClaimType::IsAdult, nullifier, &data, &dg1_hash, &device_pubkey)?;
+    Ok(PassportProofBenchSample {
+        total_ms,
+        serialized_proof_bytes: out.compressed_proof.len() / 2,
+        inner_degree_rows,
+        outer_degree_rows,
+    })
+}
+
 // [A-07] Fixture stays compiled (tests use it). Production blocking happens
 // at the JNI boundary below — release builds expose NO simulated entrypoint.
 fn get_simulated_passport(claim_type: Option<String>, domain: Option<String>) -> PassportData {

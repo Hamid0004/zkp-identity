@@ -1,14 +1,19 @@
 // proof_bench.rs
 //
-// Plonky2 ZK Proof Benchmark Engine — UPGRADED & REAL (Age Verification)
+// Plonky2 ZK Proof Benchmark Engine
 //
-// Fixes & Upgrades:
-// ✅ Real ZK Logic: "Age >= 18" Range Check implementation.
-// ✅ Witness time: as_millis() → as_micros() (0ms problem fix)
-// ✅ Memory: Rust heap directly measure (0MB problem fix)
-// ✅ CPU Peak: longer sampling window (0% problem fix)
-// ✅ Proof size: actual bincode serialization (accurate bytes)
-// ✅ Spike detection: 3-run median filter added
+// Contains two paths:
+// 1. Legacy range-check bench (`run_benchmark` / `run_benchmark_median`):
+//    times an `age - 18` range check (NOT the passport circuit).
+//    - `constraint_count` is actually `degree_rows` (`circuit_data.common.degree()`).
+//    - `witness_gen_us` times only `set_target` calls.
+//    - `proof_size_bytes` is an estimated formula, NOT bincode serialization.
+//    - `peak_memory_kb` is an after-minus-before heap delta, NOT true peak RSS.
+//    Kept intact for existing `lib.rs` JNI bindings (`ProofBenchmarkResult`).
+// 2. Real passport-circuit bench (`run_passport_benchmark`):
+//    warm-up + N runs (default 10) of `passport_security::bench_passport_proof_once()`
+//    (inner prove + recursive prove + recursive verify), reporting median/p95/max,
+//    true serialized proof size, `degree_rows`, and honest `heap_delta_kb`.
 
 use anyhow::Result;
 use plonky2::{
@@ -222,4 +227,147 @@ where
     let fri_estimate = proof.proof.opening_proof.query_round_proofs.len() * 20 * 32;
 
     wires + openings + public_in + fri_estimate
+}
+
+// ── Real Passport-Circuit Benchmark (inner + recursive + verify) ──────────────
+#[derive(Debug, Clone, Default)]
+pub struct PassportBenchSummary {
+    pub runs: usize,
+    pub warmup_runs: usize,
+    pub median_ms: u64,
+    pub p95_ms: u64,
+    pub max_ms: u64,
+    pub serialized_proof_bytes: usize,
+    pub inner_degree_rows: usize,
+    pub outer_degree_rows: usize,
+    pub heap_delta_kb: isize,
+    pub error_msg: String,
+}
+
+fn summarize_timings_ms(samples: &[u64]) -> (u64, u64, u64) {
+    if samples.is_empty() {
+        return (0, 0, 0);
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let n = sorted.len();
+    let median = sorted[n / 2];
+    // Nearest-rank p95 (1-indexed ceil(0.95 * n), clamped to valid range).
+    let p95_idx = ((n * 95 + 99) / 100).saturating_sub(1).min(n - 1);
+    let p95 = sorted[p95_idx];
+    let max = sorted[n - 1];
+    (median, p95, max)
+}
+
+/// Benchmarks `passport_security::generate_zk_proof` (inner + recursive + verify).
+/// Performs 1 warm-up run (excluded from stats) so circuit setup is not counted.
+pub fn run_passport_benchmark(runs: usize) -> PassportBenchSummary {
+    let run_count = runs.max(1);
+    let warmup_runs = 1usize;
+
+    // Warm-up (also initializes OnceLock circuits)
+    if let Err(e) = crate::passport_security::bench_passport_proof_once() {
+        return PassportBenchSummary {
+            runs: 0,
+            warmup_runs,
+            error_msg: format!("warmup failed: {e}"),
+            ..Default::default()
+        };
+    }
+
+    let mem_before = current_heap_bytes() as isize;
+    let mut timings = Vec::with_capacity(run_count);
+    let mut proof_bytes = 0usize;
+    let mut inner_rows = 0usize;
+    let mut outer_rows = 0usize;
+
+    for i in 0..run_count {
+        match crate::passport_security::bench_passport_proof_once() {
+            Ok(sample) => {
+                timings.push(sample.total_ms);
+                proof_bytes = sample.serialized_proof_bytes;
+                inner_rows = sample.inner_degree_rows;
+                outer_rows = sample.outer_degree_rows;
+            }
+            Err(e) => {
+                return PassportBenchSummary {
+                    runs: i,
+                    warmup_runs,
+                    error_msg: format!("run {i} failed: {e}"),
+                    ..Default::default()
+                };
+            }
+        }
+    }
+
+    let mem_after = current_heap_bytes() as isize;
+    let (median_ms, p95_ms, max_ms) = summarize_timings_ms(&timings);
+
+    PassportBenchSummary {
+        runs: run_count,
+        warmup_runs,
+        median_ms,
+        p95_ms,
+        max_ms,
+        serialized_proof_bytes: proof_bytes,
+        inner_degree_rows: inner_rows,
+        outer_degree_rows: outer_rows,
+        heap_delta_kb: (mem_after - mem_before) / 1024,
+        error_msg: String::new(),
+    }
+}
+
+pub fn format_passport_bench_table(s: &PassportBenchSummary) -> String {
+    format!(
+        "metric                         | value\n         -------------------------------|------------------\n         warmup_runs                    | {}\n         timed_runs                     | {}\n         total_ms_median                | {} ms\n         total_ms_p95                   | {} ms\n         total_ms_max                   | {} ms\n         serialized_proof_bytes         | {} B\n         inner_degree_rows              | {}\n         outer_degree_rows              | {}\n         heap_delta_kb (after - before) | {} KB (not true peak RSS)\n         error                          | {}\n",
+        s.warmup_runs,
+        s.runs,
+        s.median_ms,
+        s.p95_ms,
+        s.max_ms,
+        s.serialized_proof_bytes,
+        s.inner_degree_rows,
+        s.outer_degree_rows,
+        s.heap_delta_kb,
+        if s.error_msg.is_empty() { "none" } else { &s.error_msg }
+    )
+}
+
+#[cfg(test)]
+mod bench_tests {
+    use super::*;
+
+    #[test]
+    fn percentile_math_and_table_labels() {
+        let (med, p95, max) = summarize_timings_ms(&[50, 10, 40, 20, 30, 100, 60, 70, 80, 90]);
+        assert_eq!(med, 60);
+        assert_eq!(p95, 100);
+        assert_eq!(max, 100);
+
+        let table = format_passport_bench_table(&PassportBenchSummary {
+            runs: 10,
+            warmup_runs: 1,
+            median_ms: med,
+            p95_ms: p95,
+            max_ms: max,
+            serialized_proof_bytes: 0,
+            inner_degree_rows: 0,
+            outer_degree_rows: 0,
+            heap_delta_kb: 0,
+            error_msg: String::new(),
+        });
+        assert!(table.contains("inner_degree_rows"));
+        assert!(table.contains("outer_degree_rows"));
+        assert!(table.contains("serialized_proof_bytes"));
+        assert!(table.contains("heap_delta_kb (after - before)"));
+    }
+
+    #[test]
+    fn passport_circuit_benchmark_prints_table() {
+        let summary = run_passport_benchmark(10);
+        println!("\n{}", format_passport_bench_table(&summary));
+        assert!(summary.error_msg.is_empty(), "{}", summary.error_msg);
+        assert!(summary.serialized_proof_bytes > 0);
+        assert!(summary.inner_degree_rows > 0 && summary.outer_degree_rows > 0);
+    }
 }
