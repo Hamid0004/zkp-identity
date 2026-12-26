@@ -10,8 +10,14 @@ import android.os.Bundle
 import android.util.Log
 import android.view.View
 import android.view.animation.AccelerateDecelerateInterpolator
+import android.text.InputType
+import android.view.Gravity
+import android.view.ViewGroup
 import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
@@ -26,6 +32,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONException
+import java.security.MessageDigest
 import java.util.EnumMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -60,9 +67,24 @@ class OfflineMenuActivity : AppCompatActivity() {
         private const val MODE_FORWARD = "FWD"
         private const val MODE_REVERSE = "RWD"
         private const val MODE_RANDOM = "RND"
+
+        private const val DEFAULT_TEST_PAYLOAD_BYTES = 127_400
+        private val TEST_CHUNK_SIZES = intArrayOf(400, 600, 800, 1200)
+        private val TEST_FRAME_DELAYS_MS = longArrayOf(125L, 200L, 333L)
     }
 
     private external fun stringFromRust(): String
+    private external fun generateTestChunks(payloadBytes: Int, chunkSize: Int): String
+
+    private fun fetchTestChunks(payloadBytes: Int, chunkSize: Int): String? {
+        if (!BuildConfig.DEBUG) return null
+        return try {
+            generateTestChunks(payloadBytes, chunkSize)
+        } catch (e: UnsatisfiedLinkError) {
+            Log.w(TAG, "generateTestChunks unavailable in this native build", e)
+            null
+        }
+    }
 
     private lateinit var imgQr: ImageView
     private lateinit var tvStatus: TextView
@@ -87,6 +109,11 @@ class OfflineMenuActivity : AppCompatActivity() {
     private var sessionId: String? = null
     private var transmissionStartTime = 0L
     private var totalFramesTransmitted = 0
+    @Volatile private var activeFrameDelayMs = FRAME_DELAY_MS
+    private var debugChunkSizeIndex = TEST_CHUNK_SIZES.lastIndex
+    private var debugFrameDelayIndex = 1 // 200ms default
+    private var debugInfoText: TextView? = null
+    private var debugPayloadInput: EditText? = null
     private var currentCycleNumber = 0
     private var wakeLock: android.os.PowerManager.WakeLock? = null
 
@@ -118,6 +145,7 @@ class OfflineMenuActivity : AppCompatActivity() {
 
         initializeComponents()
         setupClickListeners()
+        if (BuildConfig.DEBUG) setupDebugBenchControls()
         initializeWakeLock()
         
         // Start breathing animation
@@ -179,6 +207,7 @@ class OfflineMenuActivity : AppCompatActivity() {
 
     private fun startTransmission() {
         if (!isGeneratingProof.compareAndSet(false, true)) return
+        activeFrameDelayMs = FRAME_DELAY_MS
         sessionId = generateSessionId()
         updateUIForComputing()
         acquireWakeLock()
@@ -303,7 +332,7 @@ class OfflineMenuActivity : AppCompatActivity() {
                     if (isTransmitting.get()) displayQRCode(bitmap, index, dataChunks.length(), mode)
                 }
             } catch (e: Exception) { }
-            delay(FRAME_DELAY_MS)
+            delay(activeFrameDelayMs)
         }
         return true
     }
@@ -455,5 +484,144 @@ class OfflineMenuActivity : AppCompatActivity() {
         }
         
         Log.d(TAG, "Breathing animation started")
+    }
+
+    private fun setupDebugBenchControls() {
+        val contentRoot = findViewById<ViewGroup>(android.R.id.content) ?: return
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.argb(220, 12, 18, 28))
+            setPadding(16, 12, 16, 12)
+        }
+
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        val payloadInput = EditText(this).apply {
+            setText(DEFAULT_TEST_PAYLOAD_BYTES.toString())
+            hint = "bytes"
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.LTGRAY)
+            textSize = 12f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        debugPayloadInput = payloadInput
+
+        val btnChunk = Button(this).apply {
+            text = "C:${TEST_CHUNK_SIZES[debugChunkSizeIndex]}"
+            textSize = 11f
+            setOnClickListener {
+                debugChunkSizeIndex = (debugChunkSizeIndex + 1) % TEST_CHUNK_SIZES.size
+                text = "C:${TEST_CHUNK_SIZES[debugChunkSizeIndex]}"
+            }
+        }
+
+        val btnDelay = Button(this).apply {
+            text = "D:${TEST_FRAME_DELAYS_MS[debugFrameDelayIndex]}ms"
+            textSize = 11f
+            setOnClickListener {
+                debugFrameDelayIndex = (debugFrameDelayIndex + 1) % TEST_FRAME_DELAYS_MS.size
+                text = "D:${TEST_FRAME_DELAYS_MS[debugFrameDelayIndex]}ms"
+            }
+        }
+
+        val btnSendTest = Button(this).apply {
+            text = "Send test payload"
+            textSize = 11f
+            setOnClickListener {
+                if (!isTransmitting.get() && !isGeneratingProof.get()) {
+                    startTestPayloadTransmission()
+                } else {
+                    stopTransmission()
+                }
+            }
+        }
+
+        val infoTv = TextView(this).apply {
+            setTextColor(Color.CYAN)
+            textSize = 11f
+            text = "DEBUG QRBENCH ready"
+        }
+        debugInfoText = infoTv
+
+        row.addView(payloadInput)
+        row.addView(btnChunk)
+        row.addView(btnDelay)
+        panel.addView(row)
+        panel.addView(btnSendTest)
+        panel.addView(infoTv)
+
+        val params = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or Gravity.CENTER_HORIZONTAL
+        )
+        contentRoot.addView(panel, params)
+    }
+
+    private fun startTestPayloadTransmission() {
+        if (!BuildConfig.DEBUG) return
+        if (!isGeneratingProof.compareAndSet(false, true)) return
+
+        val payloadBytes = debugPayloadInput?.text?.toString()?.toIntOrNull() ?: DEFAULT_TEST_PAYLOAD_BYTES
+        val chunkSize = TEST_CHUNK_SIZES[debugChunkSizeIndex]
+        val frameDelayMs = TEST_FRAME_DELAYS_MS[debugFrameDelayIndex]
+        activeFrameDelayMs = frameDelayMs
+        sessionId = generateSessionId()
+        updateUIForComputing()
+        acquireWakeLock()
+
+        proofGenerationJob = lifecycleScope.launch {
+            val startTime = System.currentTimeMillis()
+            val result = withContext(Dispatchers.IO) {
+                val jsonResponse = fetchTestChunks(payloadBytes, chunkSize)
+                    ?: return@withContext ProofGenerationResult.Failure("Test JNI unavailable", null)
+                val chunks = try {
+                    JSONArray(jsonResponse)
+                } catch (e: JSONException) {
+                    return@withContext ProofGenerationResult.Failure("Invalid test chunk JSON", e)
+                }
+                if (chunks.length() == 0) {
+                    return@withContext ProofGenerationResult.Failure("Empty test chunks", null)
+                }
+                if (chunks.length() == 1 && chunks.optString(0).startsWith("Error: ")) {
+                    return@withContext ProofGenerationResult.Failure(chunks.getString(0), null)
+                }
+                if (chunks.length() > MAX_CHUNKS) {
+                    return@withContext ProofGenerationResult.Failure(
+                        "Too many QR chunks: ${chunks.length()} (max $MAX_CHUNKS)", null
+                    )
+                }
+                val sha8 = computeReassembledSha8(chunks)
+                withContext(Dispatchers.Main) {
+                    debugInfoText?.text = "bytes=$payloadBytes chunk=$chunkSize K=${chunks.length()} delay=${frameDelayMs}ms sha8=$sha8"
+                }
+                ProofGenerationResult.Success(chunks, System.currentTimeMillis() - startTime)
+            }
+            handleProofGenerationResult(result)
+        }
+    }
+
+    private fun computeReassembledSha8(chunks: JSONArray): String {
+        val ordered = arrayOfNulls<String>(chunks.length())
+        for (i in 0 until chunks.length()) {
+            val parts = chunks.getString(i).split("|")
+            if (parts.size < 2) continue
+            val header = parts[0].split("/")
+            if (header.size != 2) continue
+            val idx = header[0].toIntOrNull() ?: continue
+            if (idx in 1..ordered.size) {
+                ordered[idx - 1] = parts[1]
+            }
+        }
+        val sb = StringBuilder()
+        for (part in ordered) {
+            if (part != null) sb.append(part)
+        }
+        val digest = MessageDigest.getInstance("SHA-256").digest(sb.toString().toByteArray(Charsets.UTF_8))
+        return digest.take(4).joinToString("") { "%02x".format(it) }
     }
 }
