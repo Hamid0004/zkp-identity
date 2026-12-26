@@ -53,6 +53,7 @@ type F = <C as GenericConfig<D>>::F;
 const MIN_REQUIRED_BALANCE: u64 = 10_000;
 const USER_REAL_BALANCE: u64 = 50_000;
 const QR_CHUNK_SIZE: usize = 1200;
+const MAX_CHUNKS: usize = 500;
 const PROOF_VALIDITY_WINDOW_SECS: u64 = 300;
 const MAX_TIMESTAMP_DRIFT_SECS: i64 = 30;
 const MIN_NONCE_VALUE: u64 = 1_000_000_000;
@@ -119,7 +120,8 @@ struct SecureChunk {
     total: usize,
     payload: String,
     crc32: u32,
-    signature: String,
+    // Unkeyed SHA-256 integrity checksum over index|total|payload|crc32 (not a signature).
+    checksum: String,
 }
 
 impl SecureChunk {
@@ -128,22 +130,48 @@ impl SecureChunk {
         hasher.update(payload.as_bytes());
         let crc32 = hasher.finalize();
 
-        let mut sha_hasher = Sha256::new();
-        let index_i32 = index as i32;
-        let total_i32 = total as i32;
-
-        sha_hasher.update(index_i32.to_le_bytes());
-        sha_hasher.update(total_i32.to_le_bytes());
-        sha_hasher.update(payload.as_bytes());
-        sha_hasher.update(crc32.to_le_bytes());
-
-        let signature = hex::encode(sha_hasher.finalize());
-        Self { index, total, payload, crc32, signature }
+        let checksum = compute_chunk_checksum(index, total, &payload, crc32);
+        Self { index, total, payload, crc32, checksum }
     }
 
     fn to_qr_format(&self) -> String {
-        format!("{}/{}|{}|{}|{}", self.index, self.total, self.payload, self.crc32, self.signature)
+        format!("{}/{}|{}|{}|{}", self.index, self.total, self.payload, self.crc32, self.checksum)
     }
+}
+
+fn compute_chunk_checksum(index: usize, total: usize, payload: &str, crc32: u32) -> String {
+    let mut sha_hasher = Sha256::new();
+    let index_i32 = index as i32;
+    let total_i32 = total as i32;
+    sha_hasher.update(index_i32.to_le_bytes());
+    sha_hasher.update(total_i32.to_le_bytes());
+    sha_hasher.update(payload.as_bytes());
+    sha_hasher.update(crc32.to_le_bytes());
+    hex::encode(sha_hasher.finalize())
+}
+
+/// Encodes raw proof bytes into QR chunks using a single Base64 layer
+/// (`proof_bytes -> base64 -> SecureProof JSON -> chunks`, no outer Base64).
+fn encode_proof_to_chunks(proof_bytes: &[u8], session_id: String) -> Result<Vec<String>> {
+    let proof_base64 = general_purpose::STANDARD.encode(proof_bytes);
+    let secure_proof = SecureProof::new(proof_base64, session_id);
+    let secure_proof_json = serde_json::to_string(&secure_proof)
+        .context("Secure proof JSON serialization failed")?;
+
+    let total_chunks = (secure_proof_json.len() + QR_CHUNK_SIZE - 1) / QR_CHUNK_SIZE;
+    if total_chunks == 0 || total_chunks > MAX_CHUNKS {
+        bail!("Proof requires {} chunks (max {})", total_chunks, MAX_CHUNKS);
+    }
+
+    let mut chunks = Vec::with_capacity(total_chunks);
+    for i in 0..total_chunks {
+        let start = i * QR_CHUNK_SIZE;
+        let end = min(start + QR_CHUNK_SIZE, secure_proof_json.len());
+        let payload = secure_proof_json[start..end].to_string();
+        let secure_chunk = SecureChunk::new(i + 1, total_chunks, payload);
+        chunks.push(secure_chunk.to_qr_format());
+    }
+    Ok(chunks)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -235,24 +263,8 @@ pub extern "C" fn Java_com_example_zkpapp_OfflineMenuActivity_stringFromRust(
         let proof = circuit.data.prove(pw).context("Proof generation failed")?;
 
         let proof_bytes = bincode::serialize(&proof).context("Serialization failed")?;
-        let proof_base64 = general_purpose::STANDARD.encode(proof_bytes);
-
         let session_id = generate_session_id();
-        let secure_proof = SecureProof::new(proof_base64, session_id);
-
-        let secure_proof_json = serde_json::to_string(&secure_proof)
-            .context("Secure proof JSON serialization failed")?;
-        let secure_proof_base64 = general_purpose::STANDARD.encode(secure_proof_json);
-
-        let total_chunks = (secure_proof_base64.len() + QR_CHUNK_SIZE - 1) / QR_CHUNK_SIZE;
-        let mut chunks = Vec::with_capacity(total_chunks);
-        for i in 0..total_chunks {
-            let start = i * QR_CHUNK_SIZE;
-            let end = min(start + QR_CHUNK_SIZE, secure_proof_base64.len());
-            let payload = secure_proof_base64[start..end].to_string();
-            let secure_chunk = SecureChunk::new(i + 1, total_chunks, payload);
-            chunks.push(secure_chunk.to_qr_format());
-        }
+        let chunks = encode_proof_to_chunks(&proof_bytes, session_id)?;
 
         info!("🎉 TOTAL TIME: {:.2?}", overall_start.elapsed());
         serde_json::to_string(&chunks).context("JSON array serialization failed")
@@ -288,12 +300,8 @@ pub extern "C" fn Java_com_example_zkpapp_VerifierActivity_verifyProofFromRust(
 
     let result = panic::catch_unwind(|| -> String {
         let start_time = Instant::now();
-        let secure_json = match general_purpose::STANDARD.decode(&proof_input) {
-            Ok(b) => String::from_utf8_lossy(&b).to_string(),
-            Err(_) => return "❌ Error: Invalid Base64".to_string(),
-        };
-
-        let secure_proof: SecureProof = match serde_json::from_str(&secure_json) {
+        // Single Base64 layer: reassembled QR payload is SecureProof JSON directly.
+        let secure_proof: SecureProof = match serde_json::from_str(&proof_input) {
             Ok(p) => p,
             Err(e) => return format!("❌ Error: Invalid JSON structure ({})", e),
         };
@@ -351,4 +359,93 @@ fn generate_session_id() -> String {
         .as_millis();
     let mut rng = thread_rng();
     format!("session_{}_{}", timestamp, rng.gen::<u32>())
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+
+    fn reassemble_and_verify_chunks(chunks: &[String]) -> Result<Vec<u8>> {
+        if chunks.is_empty() || chunks.len() > MAX_CHUNKS {
+            bail!("Invalid chunk count: {} (max {})", chunks.len(), MAX_CHUNKS);
+        }
+        let mut assembled = vec![String::new(); chunks.len()];
+        let expected_total = chunks.len();
+        for raw in chunks {
+            let parts: Vec<&str> = raw.split('|').collect();
+            if parts.len() != 4 {
+                bail!("Expected 4 pipe-delimited fields, got {}", parts.len());
+            }
+            let header: Vec<&str> = parts[0].split('/').collect();
+            if header.len() != 2 {
+                bail!("Invalid chunk header");
+            }
+            let idx: usize = header[0].parse()?;
+            let total: usize = header[1].parse()?;
+            if total != expected_total || idx < 1 || idx > total {
+                bail!("Chunk index/total out of range");
+            }
+            if total > MAX_CHUNKS {
+                bail!("Too many chunks: {} > {}", total, MAX_CHUNKS);
+            }
+            let payload = parts[1];
+            let crc32: u32 = parts[2].parse()?;
+            let mut hasher = Crc32Hasher::new();
+            hasher.update(payload.as_bytes());
+            if hasher.finalize() != crc32 {
+                bail!("CRC32 mismatch on chunk {}", idx);
+            }
+            let expected_checksum = compute_chunk_checksum(idx, total, payload, crc32);
+            if parts[3] != expected_checksum {
+                bail!("Checksum mismatch on chunk {}", idx);
+            }
+            assembled[idx - 1] = payload.to_string();
+        }
+        let joined = assembled.concat();
+        let secure_proof: SecureProof = serde_json::from_str(&joined)?;
+        secure_proof.verify_integrity()?;
+        secure_proof.metadata.is_valid("any")?;
+        let decoded = general_purpose::STANDARD.decode(&secure_proof.proof_data)?;
+        Ok(decoded)
+    }
+
+    #[test]
+    fn round_trip_single_base64_and_frame_reduction() {
+        // Use a realistic 127,400-byte payload matching the measured recursive proof size.
+        let sample_proof: Vec<u8> = (0..127_400).map(|i| (i % 251) as u8).collect();
+        let session = "session_123_456".to_string();
+
+        // Measure legacy double-Base64 frame count for comparison.
+        let inner_b64 = general_purpose::STANDARD.encode(&sample_proof);
+        let sp = SecureProof::new(inner_b64, session.clone());
+        let sp_json = serde_json::to_string(&sp).unwrap();
+        let double_b64 = general_purpose::STANDARD.encode(&sp_json);
+        let frames_before = (double_b64.len() + QR_CHUNK_SIZE - 1) / QR_CHUNK_SIZE;
+
+        // New single-Base64 path.
+        let chunks = encode_proof_to_chunks(&sample_proof, session).unwrap();
+        let frames_after = chunks.len();
+        println!("QR frames (127,400 B proof): before={} after={}", frames_before, frames_after);
+        assert!(frames_after < frames_before, "expected fewer frames after removing double Base64");
+        assert!(frames_after <= MAX_CHUNKS);
+
+        let recovered = reassemble_and_verify_chunks(&chunks).unwrap();
+        assert_eq!(recovered, sample_proof);
+    }
+
+    #[test]
+    fn rejects_payload_exceeding_max_chunks() {
+        // 500 * 1200 = 600,000 JSON bytes max; 500,000 raw bytes -> ~667,000 B64 bytes -> >500 chunks.
+        let oversized = vec![0xABu8; 500_000];
+        let err = encode_proof_to_chunks(&oversized, "session_1_2".into()).unwrap_err();
+        assert!(err.to_string().contains("max 500"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn rejects_corrupted_chunk_checksum() {
+        let sample = vec![1u8, 2, 3, 4, 5, 6, 7, 8];
+        let mut chunks = encode_proof_to_chunks(&sample, "session_1_2".into()).unwrap();
+        chunks[0].push('0'); // corrupt trailing checksum hex char
+        assert!(reassemble_and_verify_chunks(&chunks).is_err());
+    }
 }

@@ -177,10 +177,10 @@ class VerifierActivity : AppCompatActivity() {
                     return
                 }
                 
-                val providedSig = parts[3]
-                val calculatedSig = calculateChunkSignature(currentIndex, total, payload, crc32Str)
-                if (!providedSig.equals(calculatedSig, ignoreCase = true)) {
-                    showError("⚠️ Tampering Detected", ErrorCode.CHECKSUM_MISMATCH)
+                val providedChecksum = parts[3]
+                val calculatedChecksum = calculateChunkChecksum(currentIndex, total, payload, crc32Str)
+                if (!providedChecksum.equals(calculatedChecksum, ignoreCase = true)) {
+                    showError("⚠️ Checksum Mismatch", ErrorCode.CHECKSUM_MISMATCH)
                     return
                 }
             }
@@ -203,9 +203,18 @@ class VerifierActivity : AppCompatActivity() {
     }
 
     private fun validateChunkSecurity(index: Int, total: Int, payload: String): Boolean {
-        if (index < 1 || index > total) return false
-        if (total > MAX_TOTAL_CHUNKS) return false
-        if (payload.length > MAX_CHUNK_SIZE) return false
+        if (index < 1 || index > total) {
+            showError("⚠️ Invalid Chunk Index ($index/$total)", ErrorCode.INVALID_FORMAT)
+            return false
+        }
+        if (total > MAX_TOTAL_CHUNKS) {
+            showError("⚠️ Too Many Chunks ($total > $MAX_TOTAL_CHUNKS)", ErrorCode.MEMORY_LIMIT_EXCEEDED)
+            return false
+        }
+        if (payload.length > MAX_CHUNK_SIZE) {
+            showError("⚠️ Chunk Too Large (${payload.length} > $MAX_CHUNK_SIZE)", ErrorCode.MEMORY_LIMIT_EXCEEDED)
+            return false
+        }
         return true
     }
 
@@ -315,7 +324,8 @@ class VerifierActivity : AppCompatActivity() {
         } catch (e: Exception) { false }
     }
 
-    private fun calculateChunkSignature(index: Int, total: Int, payload: String, crc32Str: String): String {
+    // Unkeyed SHA-256 integrity checksum over index|total|payload|crc32 (not a signature).
+    private fun calculateChunkChecksum(index: Int, total: Int, payload: String, crc32Str: String): String {
         return try {
             val digest = MessageDigest.getInstance("SHA-256")
             

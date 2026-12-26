@@ -51,7 +51,7 @@ class OfflineMenuActivity : AppCompatActivity() {
         private const val QR_MARGIN = 2
         private const val FRAME_DELAY_MS = 200L 
         private const val ERROR_DISPLAY_DURATION_MS = 4000L
-        private const val MAX_CHUNKS = 3000 
+        private const val MAX_CHUNKS = 500 // Aligned with VerifierActivity & Rust offline_identity.rs
         private const val MAX_CHUNK_SIZE = 2048
         private const val PROOF_GENERATION_TIMEOUT_MS = 30000L
         private const val ENABLE_BITMAP_CACHE = true
@@ -199,20 +199,24 @@ class OfflineMenuActivity : AppCompatActivity() {
                     return@coroutineScope ProofGenerationResult.Failure("Timeout", null)
                 }
 
-            val chunks = parseAndValidateChunks(jsonResponse)
-                ?: return@coroutineScope ProofGenerationResult.Failure("Invalid Format", null)
+            val chunks = try {
+                JSONArray(jsonResponse)
+            } catch (e: JSONException) {
+                return@coroutineScope ProofGenerationResult.Failure("Invalid Format", e)
+            }
+            if (chunks.length() == 0) {
+                return@coroutineScope ProofGenerationResult.Failure("Empty proof chunks", null)
+            }
+            if (chunks.length() > MAX_CHUNKS) {
+                return@coroutineScope ProofGenerationResult.Failure(
+                    "Too many QR chunks: ${chunks.length()} (max $MAX_CHUNKS)", null
+                )
+            }
 
             ProofGenerationResult.Success(chunks, System.currentTimeMillis() - startTime)
         } catch (e: Exception) {
             ProofGenerationResult.Failure(e.message ?: "Error", e)
         }
-    }
-
-    private fun parseAndValidateChunks(jsonResponse: String): JSONArray? {
-        return try {
-            val jsonArray = JSONArray(jsonResponse)
-            if (jsonArray.length() == 0 || jsonArray.length() > MAX_CHUNKS) null else jsonArray
-        } catch (e: JSONException) { null }
     }
 
     private suspend fun handleProofGenerationResult(result: ProofGenerationResult) {
