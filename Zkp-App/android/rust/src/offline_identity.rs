@@ -53,6 +53,8 @@ type F = <C as GenericConfig<D>>::F;
 const MIN_REQUIRED_BALANCE: u64 = 10_000;
 const USER_REAL_BALANCE: u64 = 50_000;
 const QR_CHUNK_SIZE: usize = 1200;
+const MIN_QR_CHUNK_SIZE: usize = 400;
+const MAX_QR_CHUNK_SIZE: usize = 2000;
 const MAX_CHUNKS: usize = 500;
 const PROOF_VALIDITY_WINDOW_SECS: u64 = 300;
 const MAX_TIMESTAMP_DRIFT_SECS: i64 = 30;
@@ -152,26 +154,61 @@ fn compute_chunk_checksum(index: usize, total: usize, payload: &str, crc32: u32)
 
 /// Encodes raw proof bytes into QR chunks using a single Base64 layer
 /// (`proof_bytes -> base64 -> SecureProof JSON -> chunks`, no outer Base64).
-fn encode_proof_to_chunks(proof_bytes: &[u8], session_id: String) -> Result<Vec<String>> {
+fn encode_proof_to_chunks_with(
+    proof_bytes: &[u8],
+    session_id: String,
+    chunk_size: usize,
+) -> Result<Vec<String>> {
+    if chunk_size < MIN_QR_CHUNK_SIZE || chunk_size > MAX_QR_CHUNK_SIZE {
+        bail!(
+            "chunk_size {} outside allowed range [{}, {}]",
+            chunk_size,
+            MIN_QR_CHUNK_SIZE,
+            MAX_QR_CHUNK_SIZE
+        );
+    }
+
     let proof_base64 = general_purpose::STANDARD.encode(proof_bytes);
     let secure_proof = SecureProof::new(proof_base64, session_id);
     let secure_proof_json = serde_json::to_string(&secure_proof)
         .context("Secure proof JSON serialization failed")?;
 
-    let total_chunks = (secure_proof_json.len() + QR_CHUNK_SIZE - 1) / QR_CHUNK_SIZE;
+    let total_chunks = (secure_proof_json.len() + chunk_size - 1) / chunk_size;
     if total_chunks == 0 || total_chunks > MAX_CHUNKS {
         bail!("Proof requires {} chunks (max {})", total_chunks, MAX_CHUNKS);
     }
 
     let mut chunks = Vec::with_capacity(total_chunks);
     for i in 0..total_chunks {
-        let start = i * QR_CHUNK_SIZE;
-        let end = min(start + QR_CHUNK_SIZE, secure_proof_json.len());
+        let start = i * chunk_size;
+        let end = min(start + chunk_size, secure_proof_json.len());
         let payload = secure_proof_json[start..end].to_string();
         let secure_chunk = SecureChunk::new(i + 1, total_chunks, payload);
         chunks.push(secure_chunk.to_qr_format());
     }
     Ok(chunks)
+}
+
+fn encode_proof_to_chunks(proof_bytes: &[u8], session_id: String) -> Result<Vec<String>> {
+    encode_proof_to_chunks_with(proof_bytes, session_id, QR_CHUNK_SIZE)
+}
+
+#[cfg(any(debug_assertions, test))]
+fn build_synthetic_test_chunks(payload_bytes: i32, chunk_size: i32) -> Result<Vec<String>> {
+    if payload_bytes <= 0 || payload_bytes > 1_000_000 {
+        bail!("payload_bytes {} outside allowed range [1, 1000000]", payload_bytes);
+    }
+    if chunk_size < 0 {
+        bail!(
+            "chunk_size {} outside allowed range [{}, {}]",
+            chunk_size,
+            MIN_QR_CHUNK_SIZE,
+            MAX_QR_CHUNK_SIZE
+        );
+    }
+    let payload: Vec<u8> = (0..(payload_bytes as usize)).map(|i| (i % 251) as u8).collect();
+    let session_id = generate_session_id();
+    encode_proof_to_chunks_with(&payload, session_id, chunk_size as usize)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -274,6 +311,35 @@ pub extern "C" fn Java_com_example_zkpapp_OfflineMenuActivity_stringFromRust(
         Ok(Ok(json)) => json,
         Ok(Err(e)) => json!([format!("Error: {}", e)]).to_string(),
         Err(_) => json!(["Error: Rust Critical Panic"]).to_string()
+    };
+
+    let c_str = CString::new(output).unwrap_or_else(|_| CString::new("[]").unwrap());
+    env.new_string(c_str.to_str().unwrap_or("[]")).expect("JNI Failed").into_raw()
+}
+
+#[cfg(debug_assertions)]
+#[no_mangle]
+pub extern "C" fn Java_com_example_zkpapp_OfflineMenuActivity_generateTestChunks(
+    env: JNIEnv,
+    _class: JClass,
+    payload_bytes: jni::sys::jint,
+    chunk_size: jni::sys::jint,
+) -> jstring {
+    init_logger();
+    info!(
+        "QRBENCH: generating synthetic test chunks (payload_bytes={}, chunk_size={})",
+        payload_bytes, chunk_size
+    );
+
+    let result = panic::catch_unwind(|| -> Result<String> {
+        let chunks = build_synthetic_test_chunks(payload_bytes, chunk_size)?;
+        serde_json::to_string(&chunks).context("JSON array serialization failed")
+    });
+
+    let output = match result {
+        Ok(Ok(json)) => json,
+        Ok(Err(e)) => json!([format!("Error: {}", e)]).to_string(),
+        Err(_) => json!(["Error: Rust Critical Panic"]).to_string(),
     };
 
     let c_str = CString::new(output).unwrap_or_else(|_| CString::new("[]").unwrap());
@@ -447,5 +513,18 @@ mod transport_tests {
         let mut chunks = encode_proof_to_chunks(&sample, "session_1_2".into()).unwrap();
         chunks[0].push('0'); // corrupt trailing checksum hex char
         assert!(reassemble_and_verify_chunks(&chunks).is_err());
+    }
+
+    #[test]
+    fn round_trip_custom_chunk_size_and_rejects_out_of_bounds() {
+        let sample: Vec<u8> = (0..127_400).map(|i| (i % 251) as u8).collect();
+        let chunks = encode_proof_to_chunks_with(&sample, "session_1_2".into(), 800).unwrap();
+        assert!(chunks.len() <= MAX_CHUNKS);
+        let recovered = reassemble_and_verify_chunks(&chunks).unwrap();
+        assert_eq!(recovered, sample);
+
+        assert!(encode_proof_to_chunks_with(&sample, "session_1_2".into(), 399).is_err());
+        assert!(encode_proof_to_chunks_with(&sample, "session_1_2".into(), 0).is_err());
+        assert!(encode_proof_to_chunks_with(&sample, "session_1_2".into(), 2001).is_err());
     }
 }
