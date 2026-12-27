@@ -55,7 +55,7 @@ jobs:
     - name: Set up Rust Toolchain
       uses: dtolnay/rust-toolchain@nightly
       with:
-        targets: aarch64-linux-android
+        targets: aarch64-linux-android, armv7-linux-androideabi
         components: rust-src
 
     # ── Step 5: Install cargo-ndk ──────────────────────────────────────────
@@ -71,7 +71,7 @@ jobs:
       working-directory: ./Zkp-App/android/rust
       run: |
         # Keep debug-only JNI exports strictly in src/debug/jniLibs (never src/main/jniLibs).
-        cargo ndk -t arm64-v8a -o ../app/src/debug/jniLibs build --release --features debug-tools
+        cargo ndk -t arm64-v8a -t armeabi-v7a -o ../app/src/debug/jniLibs build --release --features debug-tools
 
     # ── Step 7: Assemble the Android APK ──────────────────────────────────
     #    Gradle picks up the .so from jniLibs and packages it into the APK
@@ -92,5 +92,5 @@ jobs:
       uses: actions/upload-artifact@v5
       with:
         name: ZkpApp-Plonky2-Powered
-        path: Zkp-App/android/app/build/outputs/apk/debug/app-arm64-v8a-debug.apk
+        path: Zkp-App/android/app/build/outputs/apk/debug/*.apk
         if-no-files-found: warn
