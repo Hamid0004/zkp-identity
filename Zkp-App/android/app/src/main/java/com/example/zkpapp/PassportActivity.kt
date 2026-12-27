@@ -198,7 +198,11 @@ class PassportActivity : AppCompatActivity() {
     // ── Lifecycle ─────────────────────────────────────────────────────────────
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
+        // Release builds keep FLAG_SECURE (no screenshots / recents thumbnail of passport data).
+        // Debug builds allow screenshots so the scan flow can be documented and debugged.
+        if (!BuildConfig.DEBUG) {
+            window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
+        }
         window.statusBarColor = colorBg
         window.navigationBarColor = colorBg
 
