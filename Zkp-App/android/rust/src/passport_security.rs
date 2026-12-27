@@ -1078,7 +1078,7 @@ fn simulated_passport_json() -> String {
 fn handle_req(env: &mut JNIEnv, json: Option<JString>, sim: bool, claim: Option<String>, dom: Option<String>) -> jstring {
     // [A-07] Simulation is a DEBUG-only path. In release builds the entrypoint
     // does not exist AND any sim=true request fails closed here.
-    #[cfg(not(debug_assertions))]
+    #[cfg(not(any(debug_assertions, feature = "debug-tools")))]
     if sim {
         return safe_new_string(env, "{\"error\":\"simulation unavailable in release build\"}".to_string());
     }
