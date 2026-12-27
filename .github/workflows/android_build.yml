@@ -71,6 +71,7 @@ jobs:
       working-directory: ./Zkp-App/android/rust
       run: |
         # Keep debug-only JNI exports strictly in src/debug/jniLibs (never src/main/jniLibs).
+        rustup target add aarch64-linux-android armv7-linux-androideabi
         cargo ndk -t arm64-v8a -t armeabi-v7a -o ../app/src/debug/jniLibs build --release --features debug-tools
 
     # ── Step 7: Assemble the Android APK ──────────────────────────────────
