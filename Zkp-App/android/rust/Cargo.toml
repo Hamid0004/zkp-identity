@@ -9,6 +9,12 @@ resolver = "2"
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+default = []
+# Opt-in gate for debug-only JNI exports (simulated passport fixtures & QRBENCH).
+# Enable ONLY for debug APKs (`--release --features debug-tools`); never for release APKs.
+debug-tools = []
+
 [dependencies]
 # 🌉 Android JNI Bridge
 jni = { version = "0.21.1", default-features = false }
