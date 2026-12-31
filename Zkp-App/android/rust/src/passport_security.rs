@@ -69,7 +69,7 @@ use sha2::{Sha256, Digest};
 /// [A-01a] Shared test fixtures — 44-char ICAO TD3 MRZ lines (0-indexed:
 /// doc code 0-1, state 2-4, name 5-43). Single source of truth.
 pub const MRZ_FIXTURE_L1: &str = "P<PAKARSALAN<<KHAN<<<<<<<<<<<<<<<<<<<<<<<<<<";
-pub const MRZ_FIXTURE_L2: &str = "AB12345671PAK9001011M2501017<<<<<<<<<<<<<<06";
+pub const MRZ_FIXTURE_L2: &str = "AB12345671PAK9001011M3512311<<<<<<<<<<<<<<06";
 
 #[path = "mrz.rs"]
 pub mod mrz;
@@ -114,6 +114,7 @@ mod pi {
     use std::ops::Range;
     pub const ROOT: Range<usize> = 0..4;
     pub const CLAIM_TYPE: usize = 4;
+    #[allow(dead_code)]
     pub const EXPECTED_NAT: Range<usize> = 5..9;
     pub const CHALLENGE: Range<usize> = 9..13;
     pub const SCOPE: Range<usize> = 13..17;
@@ -798,6 +799,50 @@ fn error_result(msg: String) -> PassportProofResult {
     res
 }
 
+/// Returns current UTC date as (year, month, day) using the device clock
+/// (zero-dependency Howard Hinnant `civil_from_days`).
+/// Checked against the device clock until Stage B moves expiry checks in-circuit.
+fn today_utc_ymd() -> Result<(u32, u32, u32)> {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| anyhow!("device clock is before UNIX epoch"))?
+        .as_secs();
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (y + if m <= 2 { 1 } else { 0 }) as u32;
+    Ok((year, m as u32, d as u32))
+}
+
+/// Rejects an expired TD3 MRZ `date_of_expiry` (`YYMMDD`, resolved as `2000 + YY`)
+/// against `today` `(year, month, day)`. Checked against the device clock until Stage B.
+fn check_passport_not_expired(date_of_expiry: &str, today: (u32, u32, u32)) -> Result<()> {
+    let b = date_of_expiry.as_bytes();
+    if b.len() != 6 || !b.iter().all(|c| c.is_ascii_digit()) {
+        return Err(anyhow!("invalid MRZ date_of_expiry format: '{}'", date_of_expiry));
+    }
+    let yy = date_of_expiry[0..2].parse::<u32>()?;
+    let month = date_of_expiry[2..4].parse::<u32>()?;
+    let day = date_of_expiry[4..6].parse::<u32>()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return Err(anyhow!("invalid MRZ date_of_expiry calendar date: '{}'", date_of_expiry));
+    }
+    let year = 2000 + yy;
+    if (year, month, day) < today {
+        return Err(anyhow!(
+            "passport expired on {:04}-{:02}-{:02} (device clock {:04}-{:02}-{:02})",
+            year, month, day, today.0, today.1, today.2
+        ));
+    }
+    Ok(())
+}
+
 pub fn prove_passport(mut data: PassportData) -> Result<PassportProofResult> {
     let mode_str   = format!("{:?}", data.mode);
     let claim_type = ClaimType::from_str(data.claim_type.as_deref().unwrap_or("is_adult"))?;
@@ -870,6 +915,8 @@ pub fn prove_passport(mut data: PassportData) -> Result<PassportProofResult> {
         .map_err(|e| anyhow!("DG1/MRZ extraction failed: {e}"))?;
     let mrz_parsed = mrz::parse_td3(&mrz_l1, &mrz_l2)
         .map_err(|e| anyhow!("DG1/MRZ parse failed: {e}"))?;
+    // [D-001 Stage A-2] Reject expired DG1 before proving (device clock until Stage B).
+    check_passport_not_expired(&mrz_parsed.date_of_expiry, today_utc_ymd()?)?;
     if let Some(ref nat) = data.nationality {
         if !nat.is_empty() && *nat != mrz_parsed.nationality {
             return Err(anyhow!("nationality mismatch: JSON '{}' != DG1 '{}'",
@@ -2068,7 +2115,7 @@ mod c1_tests {
     #[test]
     fn mrz_td3_valid_fixture_parses() {
         // ICAO 9303 TD3 valid fixture — check digits per 7-3-9:
-        // doc# AB1234567 => 1 · DOB 900101 => 1 · expiry 250101 => 7 (ICAO 7-3-1)
+        // doc# AB1234567 => 1 · DOB 900101 => 1 · expiry 351231 => 1 (ICAO 7-3-1)
         // personal (14x<) => 0 · composite (39 chars) => 6
         let l1 = crate::passport_security::MRZ_FIXTURE_L1;
         let l2 = crate::passport_security::MRZ_FIXTURE_L2;
@@ -2079,7 +2126,7 @@ mod c1_tests {
         assert_eq!(m.nationality, "PAK");
         assert_eq!(m.date_of_birth, "900101");
         assert_eq!(m.sex, "M");
-        assert_eq!(m.date_of_expiry, "250101");
+        assert_eq!(m.date_of_expiry, "351231");
         assert_eq!(m.surname, "ARSALAN");
         assert_eq!(m.given_names, "KHAN");
     }
@@ -2350,5 +2397,35 @@ mod d001_stage_a_tests {
             vk_digest, PINNED_OUTER_VK_DIGEST,
             "PINNED_OUTER_VK_DIGEST is empty or drifted — update constant and VERIFIER_SPEC.md §1"
         );
+    }
+}
+
+#[cfg(test)]
+mod d001_stage_a2_expiry_tests {
+    use super::*;
+
+    #[test]
+    fn expired_passport_rejected() {
+        let err = check_passport_not_expired("250101", (2026, 12, 31)).unwrap_err().to_string();
+        assert!(err.contains("passport expired on 2025-01-01"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn future_expiry_accepted() {
+        assert!(check_passport_not_expired("351231", (2026, 12, 31)).is_ok());
+    }
+
+    #[test]
+    fn expiry_boundary_today_and_yesterday() {
+        assert!(check_passport_not_expired("261231", (2026, 12, 31)).is_ok());
+        let err = check_passport_not_expired("261230", (2026, 12, 31)).unwrap_err().to_string();
+        assert!(err.contains("passport expired on 2026-12-30"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn invalid_expiry_format_rejected() {
+        assert!(check_passport_not_expired("251301", (2026, 12, 31)).is_err());
+        assert!(check_passport_not_expired("2500", (2026, 12, 31)).is_err());
+        assert!(check_passport_not_expired("abcdef", (2026, 12, 31)).is_err());
     }
 }
