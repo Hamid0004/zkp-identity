@@ -193,7 +193,7 @@ fn encode_proof_to_chunks(proof_bytes: &[u8], session_id: String) -> Result<Vec<
     encode_proof_to_chunks_with(proof_bytes, session_id, QR_CHUNK_SIZE)
 }
 
-#[cfg(any(debug_assertions, test))]
+#[cfg(any(debug_assertions, test, feature = "debug-tools"))]
 fn build_synthetic_test_chunks(payload_bytes: i32, chunk_size: i32) -> Result<Vec<String>> {
     if payload_bytes <= 0 || payload_bytes > 1_000_000 {
         bail!("payload_bytes {} outside allowed range [1, 1000000]", payload_bytes);
@@ -317,7 +317,7 @@ pub extern "C" fn Java_com_example_zkpapp_OfflineMenuActivity_stringFromRust(
     env.new_string(c_str.to_str().unwrap_or("[]")).expect("JNI Failed").into_raw()
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, feature = "debug-tools"))]
 #[no_mangle]
 pub extern "C" fn Java_com_example_zkpapp_OfflineMenuActivity_generateTestChunks(
     env: JNIEnv,

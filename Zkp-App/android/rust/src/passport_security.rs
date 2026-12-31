@@ -1037,7 +1037,7 @@ fn init_logger() {
 #[no_mangle] pub extern "system" fn Java_com_example_zkpapp_SecurityGate_generateProof(mut env: JNIEnv, _c: JClass, p: JString) -> jstring { init_logger(); handle_req(&mut env, Some(p), false, None, None) }
 // [A-07] Simulated JNI entrypoints are DEBUG-ONLY — stripped from release
 // AAR. Production must never carry a synthetic trust path.
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, feature = "debug-tools"))]
 #[no_mangle] pub extern "system" fn Java_com_example_zkpapp_SecurityGate_generateSimulatedProof(mut env: JNIEnv, _c: JClass, _u: JString) -> jstring { init_logger(); handle_req(&mut env, None, true, None, None) }
 #[no_mangle] pub extern "system" fn Java_com_example_zkpapp_SecurityGate_generateClaimProof(mut env: JNIEnv, _c: JClass, p: JString, c: JString, d: JString) -> jstring {
     init_logger();
@@ -1048,7 +1048,7 @@ fn init_logger() {
     let dom = env.get_string(&d).map(|j| j.into()).ok();
     handle_req(&mut env, Some(p), false, Some(cl), dom)
 }
-#[cfg(any(debug_assertions, test))]
+#[cfg(any(debug_assertions, test, feature = "debug-tools"))]
 fn simulated_passport_json() -> String {
     let pd = get_simulated_passport(None, None);
     serde_json::json!({
@@ -1058,13 +1058,13 @@ fn simulated_passport_json() -> String {
     .to_string()
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, feature = "debug-tools"))]
 #[no_mangle] pub extern "system" fn Java_com_example_zkpapp_SecurityGate_getSimulatedPassportJson(mut env: JNIEnv, _c: JClass) -> jstring {
     init_logger();
     safe_new_string(&mut env, simulated_passport_json())
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, feature = "debug-tools"))]
 #[no_mangle] pub extern "system" fn Java_com_example_zkpapp_SecurityGate_generateSimulatedClaimProof(mut env: JNIEnv, _c: JClass, c: JString, d: JString) -> jstring {
     init_logger();
     // [A-12] same strictness for simulated claim path
@@ -1078,7 +1078,7 @@ fn simulated_passport_json() -> String {
 fn handle_req(env: &mut JNIEnv, json: Option<JString>, sim: bool, claim: Option<String>, dom: Option<String>) -> jstring {
     // [A-07] Simulation is a DEBUG-only path. In release builds the entrypoint
     // does not exist AND any sim=true request fails closed here.
-    #[cfg(not(debug_assertions))]
+    #[cfg(not(any(debug_assertions, feature = "debug-tools")))]
     if sim {
         return safe_new_string(env, "{\"error\":\"simulation unavailable in release build\"}".to_string());
     }
