@@ -60,10 +60,10 @@ object SecurityGate {
     private const val TAG = "SecurityGate"
 
     // Rust proof version we accept — reject anything else
-    private val ACCEPTED_PROOF_VERSIONS = setOf("6.0")
-    // [K1] Expected BRIDGE_SCHEMA_DIGEST — VERIFIER_SPEC §6.5 published value.
-    // Rust computes from actual emitted keys; mismatch = schema drift.
-    private val EXPECTED_SCHEMA_DIGEST = "e04f05fb2a29949481825e02c044bad2a49a0b390205cc28b58484983213f2b3"  // [K1] v6.0 bridge sync
+    private val ACCEPTED_PROOF_VERSIONS = setOf("7.0")
+    // [D-001 Stage A] Expected BRIDGE_SCHEMA_DIGEST for v7.0 (13 sorted keys joined by 0x1F).
+    // Previous v6.0 digest: e04f05fb2a29949481825e02c044bad2a49a0b390205cc28b58484983213f2b3
+    private val EXPECTED_SCHEMA_DIGEST = "b8c84a42310653fa61c2e9e770405a0b9c54d3b33654c1f10c5f3c14016700a1"
 
     // ── Library Load ──────────────────────────────────────────────────────────
     // [FIX] @Volatile — read on Dispatchers.Default (multi-core), must be visible
@@ -144,19 +144,17 @@ object SecurityGate {
         val zkOk:           Boolean?,
         val merkleRoot:     String,
         val trustLevel:     String,         // "VERIFIED_ONLY" | "SIMULATED" | "NONE"
-        val nullifier:      String,
+        val pseudonym:      String,
         val zkOutput:       ZkProofOutput?  // null if proof not generated
     )
 
     data class ZkProofOutput(
-        val version:         String,        // Must be in ACCEPTED_PROOF_VERSIONS
-        val compressedProof: String,        // Recursive proof hex (v5.0+)
-        val root:            String,
-        val nullifier:       String,
-        val dg1Anchor:       String,
-        val validUntil:      Long,          // Unix seconds — check > now
-        val hwBinding:       String,        // Poseidon(DG1, device_pubkey)
-        val revocationId:    String,        // Poseidon(DG1, "REVOCATION")
+        val version:         String,        // Must be in ACCEPTED_PROOF_VERSIONS ("7.0")
+        val compressedProof: String,        // Recursive proof hex
+        val root:            String,        // PI 0..4
+        val challenge:       String,        // PI 9..13 (verifier nonce hash)
+        val scope:           String,        // PI 13..17 (verifier domain hash)
+        val pseudonym:       String,        // PI 17..21 (in-circuit Poseidon(tag, secret, scope))
         val claim:           ClaimOutput
     )
 
@@ -181,9 +179,10 @@ object SecurityGate {
     //   8. Return typed ProofResult
 
     suspend fun generateClaim(
-        claimType: String,          // "is_adult" | "nationality" | "is_human"
-        domain:    String,          // "discord.com", "netflix.com", etc.
-        context:   Context? = null
+        claimType:    String,       // "is_adult" | "nationality" | "is_human"
+        domain:       String,       // "discord.com", "netflix.com", etc.
+        challengeHex: String,       // Verifier nonce (16..=32 bytes hex)
+        context:      Context? = null
     ): ProofResult {
         if (!isLibraryLoaded) return ProofResult.Failure("Rust library not loaded")
 
@@ -194,21 +193,13 @@ object SecurityGate {
             return ProofResult.Failure("Session expired — scan passport again")
         }
 
-        // Snapshot identity version for stale-proof detection
-        val versionAtStart = IdentityStorage.getIdentityVersion()
-
-        // Check cache — skip Rust if proof still valid for same identity + claim
-        IdentityStorage.getCachedProof()?.let { cached ->
-            Log.d(TAG, "⚡ Returning cached proof (Rust skipped)")
-            return parseProofJson(cached)
-        }
-
         IdentityStorage.setVerifierDomain(domain)
 
         val jsonPayload = IdentityStorage.buildPassportJson(
-            claimType = claimType,
-            domain    = domain,
-            context   = context
+            claimType    = claimType,
+            domain       = domain,
+            challengeHex = challengeHex,
+            context      = context
         ) ?: return ProofResult.Failure("Failed to build passport JSON — check IdentityStorage")
 
         return withContext(Dispatchers.Default) {
@@ -223,9 +214,8 @@ object SecurityGate {
 
                 val result = parseProofJson(raw)
                 if (result is ProofResult.Success) {
-                    Log.d(TAG, "⏱ ZK proof time: ${result.result.zkProofMs}ms " +
+                    Log.d(TAG, "⏱ proof time: ${result.result.zkProofMs}ms " +
                         "| trust=${result.result.trustLevel} | status=${result.result.zkProofStatus}")
-                    IdentityStorage.cacheProofResult(raw, versionAtStart)
                 }
                 result
 
@@ -354,7 +344,7 @@ object SecurityGate {
                     Log.e(TAG, "❌ Proof version mismatch: got '$version', expected $ACCEPTED_PROOF_VERSIONS")
                     return ProofResult.Failure(
                         "Proof version mismatch: got '$version'. " +
-                        "Rebuild Rust library (expected v5.0 or v5.1)."
+                        "Rebuild Rust library (expected v7.0)."
                     )
                 }
 
@@ -363,11 +353,9 @@ object SecurityGate {
                     version         = version,
                     compressedProof = zk.optString("compressed_proof", ""),
                     root            = zk.optString("root", ""),
-                    nullifier       = zk.optString("nullifier", ""),
-                    dg1Anchor       = zk.optString("dg1_anchor", ""),
-                    validUntil      = zk.optLong("valid_until", 0L),
-                    hwBinding       = zk.optString("hw_binding", ""),
-                    revocationId    = zk.optString("revocation_id", ""),
+                    challenge       = zk.optString("challenge", ""),
+                    scope           = zk.optString("scope", ""),
+                    pseudonym       = zk.optString("pseudonym", ""),
                     claim = ClaimOutput(
                         type  = claimObj.optString("type", "unknown"),
                         value = claimObj.optBoolean("value", false)
@@ -410,7 +398,7 @@ object SecurityGate {
                 errorMsg       = root.optString("error_msg", ""),
                 merkleRoot     = root.optString("merkle_root", ""),
                 trustLevel     = root.optString("trust_level", ""),
-                nullifier      = root.optString("nullifier", ""),
+                pseudonym      = root.optString("pseudonym", ""),
                 trusted        = trusted,
                 bridgeSchemaDigest = schemaDigest,
                 zkOutput       = gatedZkOutput,

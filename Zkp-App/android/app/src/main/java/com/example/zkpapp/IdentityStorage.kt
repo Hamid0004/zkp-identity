@@ -44,8 +44,7 @@ object IdentityStorage {
     private const val KEY_COUNTRY       = "country"
     private const val KEY_DOMAIN        = "domain"
     private const val KEY_IDENTITY_VER  = "identity_ver"
-
-    private const val PROOF_TTL_MS      = 300_000L
+    private const val KEY_HOLDER_SECRET = "holder_secret_hex"
     private const val SESSION_TTL_MS    = 1_800_000L
 
     private val DOMAIN_REGEX = Regex(
@@ -69,10 +68,7 @@ object IdentityStorage {
     @Volatile private var verifierDomain:    String?    = null
     @Volatile private var createdAt:         Long       = 0L
     @Volatile private var identityVersion:   Long       = 0L
-
-    @Volatile private var cachedProofJson:   String?    = null
-    @Volatile private var proofCachedAt:     Long       = 0L
-    @Volatile private var proofIdentityVer:  Long       = -1L
+    @Volatile private var holderSecretHex:   String?    = null
     @Volatile private var cachedPubkeyHex:   String?    = null
 
     private val lock         = ReentrantReadWriteLock()
@@ -117,7 +113,6 @@ object IdentityStorage {
             createdAt       = System.currentTimeMillis()
             domain?.let { applyValidatedDomain(it) }
             identityVersion++
-            invalidateProofCacheUnsafe()
             Log.d(TAG, "✅ Identity saved to RAM | ver=$identityVersion | doc=${docNumber.take(4)}***")
         }
     }
@@ -304,26 +299,55 @@ object IdentityStorage {
         val n = domain.trim().lowercase()
         if (!n.matches(DOMAIN_REGEX)) { Log.e(TAG, "❌ Invalid domain: $domain"); return }
         verifierDomain = n
-        invalidateProofCacheUnsafe()
         Log.d(TAG, "🌐 Domain: $n")
+    }
+
+    // ── Holder Secret (D-001 Stage A) ─────────────────────────
+    // 28 random bytes (56 hex chars, non-zero) — 4x7-byte canonical Goldilocks limbs.
+    // Persisted in Keystore-backed EncryptedSharedPreferences. NEVER log or export.
+    fun getOrCreateHolderSecretHex(context: Context): String {
+        holderSecretHex?.let { return it }
+        lock.write {
+            holderSecretHex?.let { return it }
+            val prefs = getEncryptedPrefs(context)
+            val existing = prefs.getString(KEY_HOLDER_SECRET, null)
+            if (existing != null && existing.length == 56 && existing.isValidHex() && existing.any { it != '0' }) {
+                holderSecretHex = existing
+                return existing
+            }
+            val bytes = ByteArray(28)
+            do {
+                secureRandom.nextBytes(bytes)
+            } while (bytes.all { it == 0.toByte() })
+            val hex = bytes.toHex()
+            prefs.edit().putString(KEY_HOLDER_SECRET, hex).apply()
+            holderSecretHex = hex
+            return hex
+        }
     }
 
     // ── buildPassportJson ─────────────────────────────────────
 
     fun buildPassportJson(
-        claimType: String,
-        domain:    String? = null,
-        context:   Context? = null
+        claimType:    String,
+        domain:       String? = null,
+        challengeHex: String,
+        context:      Context? = null
     ): String? {
         // [K2/H1] "00" fallback REMOVED — Rust hard-errors on it anyway;
         // fail here with a CLEAR message instead of a confusing Rust rejection.
         val ctx = context ?: throw IllegalStateException(
-            "buildPassportJson: context required for device_pubkey (H1)")
+            "buildPassportJson: context required for device_pubkey and holder_secret")
         val devicePubkeyHex = getOrCreateKeystorePubkeyHex(ctx).also {
             if (it == "00" || it.length < 64) {
                 throw IllegalStateException("device_pubkey invalid (H1) — Keystore failure")
             }
         }
+        val cleanChallenge = challengeHex.trim().lowercase()
+        if (!cleanChallenge.isValidHex() || cleanChallenge.length !in 32..64) {
+            Log.e(TAG, "❌ buildPassportJson: challenge_hex must be 16..=32 bytes hex"); return null
+        }
+        val secretHex = getOrCreateHolderSecretHex(ctx)
         val deviceRngHex = generateDeviceRngHex()
 
         lock.read {
@@ -345,11 +369,7 @@ object IdentityStorage {
 
             val expectedNat = if (claimType == "nationality") nationalityCode else null
 
-            // [K2 v2] 7-field wire contract — mirror identity fields removed
-            // entirely (Rust derives attributes from DG1 post-A-01; mirrors add
-            // zero info + normalization-drift failure mode). deny_unknown
-            // Rust-side rejects anything else. mode dropped — entrypoint IS
-            // the mode (A-07).
+            // [D-001 Stage A] 9-field wire contract. deny_unknown Rust-side rejects anything else.
             return JSONObject().apply {
                 put("dg1_hex",              dg1)
                 put("sod_hex",              sod)
@@ -357,38 +377,12 @@ object IdentityStorage {
                 put("verifier_domain",      activeDomain)
                 put("device_rng_hex",       deviceRngHex)
                 put("expected_nationality", expectedNat ?: "")
-                put("device_pubkey_hex",    devicePubkeyHex)
+                put("device_pubkey_hex",    devicePubkeyHex) // reserved, unused in v7.0 (hw_binding removed)
+                put("challenge_hex",        cleanChallenge)
+                put("holder_secret_hex",    secretHex)
             }.toString()
         }
     }
-
-    // ── Proof Cache ───────────────────────────────────────────
-
-    fun cacheProofResult(proofJson: String, generatedByVersion: Long) {
-        lock.write {
-            if (identityVersion != generatedByVersion) {
-                Log.w(TAG, "⚠️ Stale proof discarded"); return
-            }
-            cachedProofJson  = proofJson
-            proofCachedAt    = System.currentTimeMillis()
-            proofIdentityVer = generatedByVersion
-            Log.d(TAG, "✅ Proof cached | ${PROOF_TTL_MS / 1000}s TTL")
-        }
-    }
-
-    fun getCachedProof(): String? {
-        lock.read {
-            val json = cachedProofJson ?: return null
-            if (identityVersion != proofIdentityVer) return null
-            val age = System.currentTimeMillis() - proofCachedAt
-            return if (age < PROOF_TTL_MS) {
-                Log.d(TAG, "⚡ Cache hit | ${(PROOF_TTL_MS - age) / 1000}s left"); json
-            } else { Log.d(TAG, "⏰ Cache expired"); null }
-        }
-    }
-
-    fun invalidateProofCache() { lock.write { invalidateProofCacheUnsafe() } }
-    private fun invalidateProofCacheUnsafe() { cachedProofJson = null; proofCachedAt = 0L; proofIdentityVer = -1L }
 
     // ── Warmup ────────────────────────────────────────────────
 
@@ -419,7 +413,7 @@ object IdentityStorage {
         nationalityCode = null; birthDate = null; expiryDate = null
         dg1Hex = null; sodHex = null; mrzLine = null; dsCertHex = null
         verifierDomain = null; countryCode = DEFAULT_COUNTRY; createdAt = 0L
-        identityVersion++; invalidateProofCacheUnsafe()
+        holderSecretHex = null; identityVersion++
     }
 
     private fun startAutoWipeDaemon() {
@@ -457,7 +451,6 @@ object IdentityStorage {
         lock.read {
             val now          = System.currentTimeMillis()
             val sessionAgeMs = if (createdAt > 0L) now - createdAt else 0L
-            val proofAgeMs   = if (proofCachedAt > 0L) now - proofCachedAt else 0L
             val s            = passportSecret
             return mapOf(
                 "has_identity"     to (s != null && s.isNotEmpty()),
@@ -465,8 +458,6 @@ object IdentityStorage {
                 "verifier_domain"  to (verifierDomain ?: "not set"),
                 "session_age_sec"  to (sessionAgeMs / 1000),
                 "session_valid"    to (createdAt > 0L && sessionAgeMs < SESSION_TTL_MS),
-                "proof_cached"     to (cachedProofJson != null),
-                "proof_age_sec"    to (proofAgeMs / 1000),
             )
         }
     }
