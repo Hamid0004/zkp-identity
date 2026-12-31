@@ -157,6 +157,9 @@ class PassportActivity : AppCompatActivity() {
     private lateinit var tvCountdown:   TextView
     private lateinit var cardIntegrity:   CardView
     private lateinit var tvIntegrityRows: TextView
+    private var tvIntegrityBadge: TextView? = null
+    private var tvCryptoBadge: TextView? = null
+    private var lastTrustVerified = false
     private lateinit var cardCrypto:      CardView
     private lateinit var tvCryptoRows:    TextView
     private lateinit var confirmationPanel: LinearLayout
@@ -524,12 +527,22 @@ class PassportActivity : AppCompatActivity() {
 
         // Crypto card
         val zkOutput  = result.zkOutput
-        val proofType = if (zkOutput != null) "RECURSIVE v${zkOutput.version}" else "NONE"
+        lastTrustVerified = result.trusted
+        val badgeText = if (result.trusted) "VERIFIED" else "SIMULATED"
+        val badgeColor = if (result.trusted) colorGreen else colorCyan
+        val badgeBg = if (result.trusted) Color.parseColor("#003322") else Color.parseColor("#002233")
+        tvIntegrityBadge?.apply { text = badgeText; setTextColor(badgeColor); background = cyberBorder(badgeBg, 20f) }
+        tvCryptoBadge?.apply { text = badgeText; setTextColor(badgeColor); background = cyberBorder(badgeBg, 20f) }
+        val proofType = when {
+            zkOutput != null -> "RECURSIVE v${zkOutput.version}"
+            result.zkProofStatus.contains("GENERATED", ignoreCase = true) -> "DEMO (local)"
+            else -> "NONE"
+        }
         cardCrypto.visibility = View.VISIBLE
         val cryptoRows = mutableListOf(
             "\uE8E8" to "Integrity:  ${result.integrityCheck}",
             "\uE86C" to "Signature:  ${result.signatureCheck}",
-            "\uE73C" to "Algorithm:  RSA-2048 + Poseidon",
+            "\uE73C" to "Algorithm:  ${if (result.signatureCheck.equals("SIMULATED", ignoreCase = true)) "SIMULATED (no RSA check)" else "RSA-2048 + Poseidon"}",
             "\uEA0B" to "ZK Proof:   ${result.zkProofStatus}",
             "\uE1A1" to "Proof Type: $proofType"
         )
@@ -550,6 +563,8 @@ class PassportActivity : AppCompatActivity() {
     private fun showRustError(reason: String) {
         updateStatus("❌ PASSPORT REJECTED", colorRed, reason.take(40).uppercase())
         cardIntegrity.visibility = View.VISIBLE
+        lastTrustVerified = false
+        tvIntegrityBadge?.apply { text = "ERROR"; setTextColor(colorRed); background = cyberBorder(Color.parseColor("#330000"), 20f) }
         tvIntegrityRows.text = "❌ Verification failed\n$reason"
     }
 
@@ -1185,7 +1200,7 @@ class PassportActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, WRAP, 1f)
         }
         val badge = TextView(this).apply {
-            text = if (isIntegrity) "VERIFIED" else "SIMULATED"
+            text = if (isIntegrity) "PENDING" else "SIMULATED"
             textSize = 12f
             setPadding(px(8), px(4), px(8), px(4))
             setTextColor(if (isIntegrity) colorGreen else colorCyan)
@@ -1237,8 +1252,8 @@ class PassportActivity : AppCompatActivity() {
         card.addView(inner)
         wrapper.addView(card)
 
-        if (isIntegrity) { cardIntegrity = card; tvIntegrityRows = tv }
-        else             { cardCrypto    = card; tvCryptoRows    = tv }
+        if (isIntegrity) { cardIntegrity = card; tvIntegrityRows = tv; tvIntegrityBadge = badge }
+        else             { cardCrypto    = card; tvCryptoRows    = tv; tvCryptoBadge    = badge }
 
         return wrapper
     }
@@ -1398,7 +1413,7 @@ return col
                 ChecklistItem("MRZ scanned", CheckState.DONE),
                 ChecklistItem("Chip unlocked", CheckState.DONE),
                 ChecklistItem("Identity data read", CheckState.DONE),
-                ChecklistItem("Signature verified", CheckState.DONE))
+                ChecklistItem(if (lastTrustVerified) "Signature verified" else "Signature simulated", CheckState.DONE))
             SessionState.ERROR -> listOf(
                 ChecklistItem("Error occurred", CheckState.FAILED))
         }

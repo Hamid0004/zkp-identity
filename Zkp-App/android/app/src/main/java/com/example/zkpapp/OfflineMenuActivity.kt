@@ -208,6 +208,7 @@ class OfflineMenuActivity : AppCompatActivity() {
     private fun startTransmission() {
         if (!isGeneratingProof.compareAndSet(false, true)) return
         activeFrameDelayMs = FRAME_DELAY_MS
+        if (BuildConfig.DEBUG) debugInfoText?.text = "Normal TRANSMIT (toy circuit)"
         sessionId = generateSessionId()
         updateUIForComputing()
         acquireWakeLock()
