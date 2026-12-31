@@ -33,8 +33,10 @@ app.use(express.static(path.join(__dirname, 'public')));
 
 const sessions = new Map();
 
-// [FIX 6] Global nullifier registry — cross-session replay prevention
-const usedNullifiers = new Set();
+// [D-001 Stage A] Demo throttle only — pseudonym is a stable per-scope ID, NOT a one-time token.
+// Replay protection must use single-use verifier-issued challenges with TTL.
+const THROTTLE_WINDOW_MS = 60 * 1000;
+const seenPseudonyms = new Map();
 
 const stats = {
   totalSessions : 0,
@@ -93,7 +95,7 @@ function createSession({ domain, claimType, callbackUrl, tier = 1 }) {
     deepLink,
     status     : STATE.PENDING,
     proof      : null,
-    nullifier  : null,
+    pseudonym  : null,
     metadata   : null,
     claimResult: null,
     createdAt  : Date.now(),
@@ -215,20 +217,18 @@ app.post('/api/proving-notify', (req, res) => {
 // App sends (buildZkAuthPayload in AuthActivity):
 // {
 //   version, domain, claim_type, challenge,
-//   nullifier, hw_binding, valid_until,
+//   pseudonym,
 //   compressed_proof, device_sig, timestamp,
 //   session_id (optional)
 // }
 app.post('/zkauth/verify', (req, res) => {
   const {
     session_id,
-    nullifier,
+    pseudonym,
     compressed_proof,
     claim_type,
     domain,
     challenge,
-    valid_until,
-    hw_binding,
     device_sig,
     version,
     timestamp,
@@ -277,22 +277,19 @@ app.post('/zkauth/verify', (req, res) => {
   if (!compressed_proof) {
     return res.status(400).json({ error: 'Missing compressed_proof', error_code: 'MISSING_PROOF' });
   }
-  if (!nullifier) {
-    return res.status(400).json({ error: 'Missing nullifier', error_code: 'MISSING_NULLIFIER' });
+  if (!pseudonym) {
+    return res.status(400).json({ error: 'Missing pseudonym', error_code: 'MISSING_PSEUDONYM' });
   }
   if (!challenge) {
     return res.status(400).json({ error: 'Missing challenge', error_code: 'MISSING_CHALLENGE' });
   }
 
-  // ── [FIX 6] Global nullifier replay check ─────────────────
-  if (usedNullifiers.has(nullifier)) {
-    log('warn', `Replay attack blocked — nullifier reused: ${nullifier.slice(0, 16)}…`);
-    return res.status(409).json({ error: 'Nullifier already used', error_code: 'REPLAY_DETECTED' });
-  }
-
-  // ── Proof expiry check ────────────────────────────────────
-  if (valid_until && valid_until < Math.floor(Date.now() / 1000)) {
-    return res.status(410).json({ error: 'Proof expired', error_code: 'PROOF_EXPIRED' });
+  // ── [D-001 Stage A] Demo rate throttle (stable per-scope pseudonym, NOT a one-time token) ──
+  const throttleKey = `${domain || ''}:${pseudonym}`;
+  const lastSeen = seenPseudonyms.get(throttleKey);
+  if (lastSeen && (Date.now() - lastSeen) < THROTTLE_WINDOW_MS) {
+    log('warn', `Demo throttle hit for pseudonym: ${pseudonym.slice(0, 16)}…`);
+    return res.status(429).json({ error: 'Rate limit window active for pseudonym', error_code: 'RATE_LIMITED' });
   }
 
   // ── Session lookup (optional — mobile may not have sessionId) ─
@@ -318,20 +315,18 @@ app.post('/zkauth/verify', (req, res) => {
   }
 
   // ── Accept proof ──────────────────────────────────────────
-  usedNullifiers.add(nullifier);  // [FIX 6] register nullifier globally
+  seenPseudonyms.set(throttleKey, Date.now());
 
   if (session) {
     session.status      = STATE.COMPLETED;
     session.proof       = compressed_proof;
-    session.nullifier   = nullifier;
+    session.pseudonym   = pseudonym;
     session.claimResult = { type: claim_type, value: true };
     session.trustLevel  = finalTrust;   // MAXIMUM | BASIC
     session.inputMode   = input_mode;   // NFC_PASSPORT | SIMULATION | DEVICE_BIOMETRIC
     session.metadata    = {
       version,
       domain,
-      hw_binding,
-      valid_until,
       timestamp,
       input_mode,
       trust_level  : finalTrust,
@@ -344,21 +339,20 @@ app.post('/zkauth/verify', (req, res) => {
   stats.totalProofs++;
   recordProofTime(timestamp ? Date.now() - timestamp : null);
 
-  log('info', `✅ ZK proof verified`, `| claim=${claim_type} | domain=${domain} | nullifier=${nullifier.slice(0,16)}…`);
+  log('info', `DEMO proof received (not cryptographically verified by relay)`, `| claim=${claim_type} | domain=${domain} | pseudonym=${pseudonym.slice(0,16)}…`);
 
   res.json({
     success     : true,
-    verified    : true,
+    verified    : false,        // Demo relay does not run Plonky2 proof verification
+    demo        : true,
     claim_type,
     domain,
-    nullifier   : nullifier.slice(0, 16) + '…',
+    pseudonym   : pseudonym.slice(0, 16) + '…',
     trust_level : finalTrust,   // MAXIMUM | BASIC
     input_mode  : input_mode,   // what proof was used
     is_maximum  : isMaximum,    // true only for real NFC passport
     verified_at : Date.now(),
-    message     : isMaximum
-      ? 'Government-verified identity confirmed'
-      : 'Device-verified identity confirmed',
+    message     : 'DEMO relay received payload (not cryptographically verified)',
   });
 });
 
@@ -368,13 +362,11 @@ app.post('/api/upload-proof', (req, res) => {
   const {
     sessionId, session_id,
     proof, proof_data, compressed_proof,
-    nullifier,
+    pseudonym,
     metadata,
     claimResult,
     claim_type,
     domain,
-    valid_until,
-    hw_binding,
     timestamp,
   } = req.body;
 
@@ -390,16 +382,20 @@ app.post('/api/upload-proof', (req, res) => {
   if (session.status === STATE.EXPIRED || Date.now() > session.expiresAt)
     return res.status(410).json({ error: 'Session expired', error_code: 'SESSION_EXPIRED' });
 
-  // Nullifier replay check
-  if (nullifier && usedNullifiers.has(nullifier)) {
-    return res.status(409).json({ error: 'Nullifier already used', error_code: 'REPLAY_DETECTED' });
+  // Demo rate throttle only — pseudonym is a stable per-scope ID, NOT a one-time token.
+  if (pseudonym) {
+    const key = `${domain || ''}:${pseudonym}`;
+    const lastSeen = seenPseudonyms.get(key);
+    if (lastSeen && (Date.now() - lastSeen) < THROTTLE_WINDOW_MS) {
+      return res.status(429).json({ error: 'Rate limit window active for pseudonym', error_code: 'RATE_LIMITED' });
+    }
+    seenPseudonyms.set(key, Date.now());
   }
-  if (nullifier) usedNullifiers.add(nullifier);
 
   session.status      = STATE.COMPLETED;
   session.proof       = proofData;
-  session.nullifier   = nullifier   || null;
-  session.metadata    = metadata    || { domain, valid_until, hw_binding, timestamp };
+  session.pseudonym   = pseudonym   || null;
+  session.metadata    = metadata    || { domain, timestamp };
   session.claimResult = claimResult || (claim_type ? { type: claim_type, value: true } : null);
   session.verifiedAt  = Date.now();
   sessions.set(sid, session);
@@ -444,7 +440,7 @@ app.get('/api/poll-status/:session_id', (req, res) => {
 
   if (session.status === STATE.COMPLETED) {
     resp.proof        = session.proof;
-    resp.nullifier    = session.nullifier;
+    resp.pseudonym    = session.pseudonym;
     resp.metadata     = session.metadata;
     resp.claim_result = session.claimResult;
     resp.verified_at  = session.verifiedAt;
@@ -464,7 +460,7 @@ app.get('/api/stats', (req, res) => res.json({
   avg_proof_time_ms    : stats.avgProofTime,
   server_uptime_seconds: Math.round(process.uptime()),
   memory_usage_mb      : Math.round(process.memoryUsage().heapUsed / 1024 / 1024),
-  nullifiers_registered: usedNullifiers.size,
+  pseudonyms_throttled : seenPseudonyms.size,
 }));
 
 app.delete('/api/session/:session_id', (req, res) => {

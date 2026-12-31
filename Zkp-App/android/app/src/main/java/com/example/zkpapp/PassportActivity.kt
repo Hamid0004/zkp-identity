@@ -464,10 +464,13 @@ class PassportActivity : AppCompatActivity() {
             try {
                 IdentityStorage.setVerifierDomain("zkpapp.local")
 
+                val selfChallenge = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
+                    .joinToString("") { "%02x".format(it) }
                 val rustResult = SecurityGate.generateClaim(
-                    claimType = "is_adult",
-                    domain    = "zkpapp.local",
-                    context   = this@PassportActivity
+                    claimType    = "is_adult",
+                    domain       = "zkpapp.local",
+                    challengeHex = selfChallenge,
+                    context      = this@PassportActivity
                 )
 
                 if (isFinishing || isDestroyed) return@launch
@@ -510,8 +513,8 @@ class PassportActivity : AppCompatActivity() {
         // Proof bar
         cardProof.visibility = View.VISIBLE
         tvProofTime.text = "${result.zkProofMs}ms"
-        val nullifierPrefix = result.nullifier.take(16).uppercase().ifEmpty { "ZK COMMITTED" }
-        tvProofHash.text = "Plonky2 · ${result.bridgeSchemaDigest.take(8)} · $nullifierPrefix…"
+        val pseudoPrefix = result.pseudonym.take(16).uppercase().ifEmpty { "COMMITTED" }
+        tvProofHash.text = "Plonky2 · ${result.bridgeSchemaDigest.take(8)} · $pseudoPrefix…"
         animateFadeIn(cardProof)
 
         // Integrity card
@@ -521,7 +524,8 @@ class PassportActivity : AppCompatActivity() {
             "\uE7FD" to "${data.firstName} ${data.lastName}",
             "\uE897" to "Integrity:  ${result.integrityCheck}",
             "\uE8E8" to "Trust:      ${result.trustLevel}${if (!result.trusted) " (DEMO)" else ""}",
-            "\uE897" to "Data:       Encrypted on device"
+            "\uE897" to "Data:       Encrypted on device",
+            "\uE88E" to "Challenge:  self-issued challenge, no freshness guarantee"
         ))
         animateFadeIn(cardIntegrity)
 
@@ -546,16 +550,8 @@ class PassportActivity : AppCompatActivity() {
             "\uEA0B" to "ZK Proof:   ${result.zkProofStatus}",
             "\uE1A1" to "Proof Type: $proofType"
         )
-        if (zkOutput != null) {
-            cryptoRows.add("\uE897" to "HW Binding: ACTIVE")
-        } else {
-            cryptoRows.add("\uE5CD" to "HW Binding: NONE")
-        }
         setIconRows(tvCryptoRows, cryptoRows)
         animateFadeIn(cardCrypto)
-        
-                // Phase 1: Lifecycle-aware countdown
-        startCountdown(zkOutput?.validUntil)
 
         scrollView.post { scrollView.fullScroll(View.FOCUS_DOWN) }
     }

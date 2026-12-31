@@ -425,46 +425,27 @@ class AuthActivity : AppCompatActivity() {
         try {
             withContext(Dispatchers.Main) { viewModel.emitLoading() }
 
-            // Step 1: proof cache
-            val cached = IdentityStorage.getCachedProof()
-            val proofJson: String
-
-            if (cached != null) {
-                Log.i(TAG, "⚡ Using cached proof")
-                proofJson = cached
-            } else {
-                // Step 2: build JSON for Rust
-                val passportJson = IdentityStorage.buildPassportJson(
-                    claimType = claim,
-                    domain    = domain,
-                    context   = this@AuthActivity
-                ) ?: run {
+            // D-001 Stage A: proof is bound to one verifier challenge — never reuse from cache.
+            Log.i(TAG, "🔐 Generating proof | claim=$claim | domain=$domain")
+            val t = System.currentTimeMillis()
+            val proofResult = SecurityGate.generateClaim(
+                claimType    = claim,
+                domain       = domain,
+                challengeHex = challenge,
+                context      = this@AuthActivity
+            )
+            val rawProof = when (proofResult) {
+                is SecurityGate.ProofResult.Success -> proofResult.result.zkOutput?.compressedProof
+                is SecurityGate.ProofResult.Failure -> null
+            }
+                ?: run {
                     withContext(Dispatchers.Main) {
-                        showZkError("Passport data unavailable.\nPlease scan your passport again.")
+                        showZkError("Verification failed.\nPlease try again or rescan your passport.")
                     }
                     return
                 }
-
-                // Step 3: Plonky2 ZK proof
-                Log.i(TAG, "🔐 Generating proof | claim=$claim | domain=$domain")
-                val t        = System.currentTimeMillis()
-                val proofResult = SecurityGate.generateClaim(claimType = claim, domain = domain, context = this@AuthActivity)
-                val rawProof = when (proofResult) {
-                    is SecurityGate.ProofResult.Success -> proofResult.result.zkOutput?.compressedProof
-                    is SecurityGate.ProofResult.Failure -> null
-                }
-                    ?: run {
-                        withContext(Dispatchers.Main) {
-                            showZkError("Verification failed.\nPlease try again or rescan your passport.")
-                        }
-                        return
-                    }
-                Log.i(TAG, "✅ Proof in ${System.currentTimeMillis() - t}ms")
-
-                // Step 4: cache
-                IdentityStorage.cacheProofResult(rawProof, IdentityStorage.getIdentityVersion())
-                proofJson = rawProof
-            }
+            Log.i(TAG, "✅ Proof in ${System.currentTimeMillis() - t}ms")
+            val proofJson = rawProof
 
             // Step 5: sign payload
             // Extract input_mode from Rust proof — tells server real vs simulation
@@ -509,11 +490,9 @@ class AuthActivity : AppCompatActivity() {
         inputMode:  String = "UNKNOWN"
     ): String {
         return try {
-            val obj        = JSONObject(proofJson)
-            val nullifier  = obj.optString("nullifier",         "")
-            val hwBinding  = obj.optString("hw_binding",        "")
-            val validUntil = obj.optLong  ("valid_until",       0L)
-            val compProof  = obj.optString("compressed_proof",  "")
+            val obj       = JSONObject(proofJson)
+            val pseudonym = obj.optString("pseudonym",        "")
+            val compProof = obj.optString("compressed_proof", "")
 
             // Trust level based on input_mode
             // NFC_PASSPORT → MAXIMUM | SIMULATION/UNKNOWN → BASIC
@@ -522,17 +501,15 @@ class AuthActivity : AppCompatActivity() {
                 else           -> "BASIC"
             }
 
-            val sigInput = "$challenge|$domain|$nullifier|$claim"
+            val sigInput = "$challenge|$domain|$pseudonym|$claim"
             val devSig   = signWithDeviceKey(sigInput)
 
             JSONObject().apply {
-                put("version",          "2.0")
+                put("version",          "7.0")
                 put("domain",           domain)
                 put("claim_type",       claim)
                 put("challenge",        challenge)
-                put("nullifier",        nullifier)
-                put("hw_binding",       hwBinding)
-                put("valid_until",      validUntil)
+                put("pseudonym",        pseudonym)
                 put("compressed_proof", compProof)
                 put("device_sig",       devSig)
                 put("input_mode",       inputMode)   // NFC_PASSPORT | SIMULATION

@@ -97,9 +97,29 @@ type C = PoseidonGoldilocksConfig;
 type F = <C as GenericConfig<2>>::F;
 const D: usize = 2;
 
-const PROOF_TTL_SECS: u64 = 300; // 5 minutes validity
+const PROOF_VERSION: &str = "7.0";
 
-const PROOF_VERSION: &str = "6.0";
+// Domain separation tag "ZKPS" for in-circuit pseudonym derivation:
+// pseudonym = Poseidon(DOMAIN_TAG || holder_secret[0..4] || scope[0..4])
+const DOMAIN_TAG_U64: u64 = 0x5A4B_5053;
+
+// Pinned outer recursive circuit verifier digest (VERIFIER_SPEC §1).
+// Populate from the value printed by `vk_pin` on the first `cargo test --release --lib` run.
+/// [D-001 Stage A] Pinned outer recursive circuit VK digest (v7.0).
+/// Populate from `cargo test --release --lib d001_stage_a_tests::vk_pin -- --nocapture`.
+/// `vk_pin` fails if this is empty or drifts.
+const PINNED_OUTER_VK_DIGEST: &str = "0bb0ed67289c83188f11a8bc4e49e8da353000ef44508d12391609502d9186d9";
+
+mod pi {
+    use std::ops::Range;
+    pub const ROOT: Range<usize> = 0..4;
+    pub const CLAIM_TYPE: usize = 4;
+    pub const EXPECTED_NAT: Range<usize> = 5..9;
+    pub const CHALLENGE: Range<usize> = 9..13;
+    pub const SCOPE: Range<usize> = 13..17;
+    pub const PSEUDONYM: Range<usize> = 17..21;
+    pub const PI_COUNT: usize = 21;
+}
 // ─────────────────────────────────────────────────────────────────────────────
 // STATIC CIRCUIT CACHE (Inner & Outer Circuits)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -107,13 +127,12 @@ const PROOF_VERSION: &str = "6.0";
 struct UniversalCircuit {
     data:                  CircuitData<F, C, D>,
     root_t:                HashOutTarget,
-    nullifier_t:           HashOutTarget,
     claim_type_t:          Target,
-    dg1_anchor_t:          HashOutTarget,
-    valid_until_t:         Target,
     expected_nat_t:        HashOutTarget,
-    hw_binding_t:          HashOutTarget, // [NEW v5.0] Device binding
-    revocation_id_t:       HashOutTarget, // [NEW v5.0] Revocation check
+    challenge_t:           HashOutTarget,
+    scope_t:               HashOutTarget,
+    secret_t:              HashOutTarget,
+    pseudonym_t:           HashOutTarget,
     leaf_t:                HashOutTarget,
     sibling_1_t:           HashOutTarget,
     sibling_2_t:           HashOutTarget,
@@ -143,7 +162,7 @@ static CIRCUITS: OnceLock<EngineCircuits> = OnceLock::new();
 fn get_circuits() -> &'static EngineCircuits {
     CIRCUITS.get_or_init(|| {
         let t = Instant::now();
-        info!("⚡ [ONCE] Building v6.0 ZK Circuits (Inner + Recursive)...");
+        info!("⚡ [ONCE] Building v7.0 Circuits (Inner + Recursive, PI_COUNT=21)...");
         let inner = build_universal_circuit();
         let outer = build_recursive_circuit(&inner);
         info!("✅ [DONE] Circuits built in {}ms — cached permanently", t.elapsed().as_millis());
@@ -159,15 +178,14 @@ fn build_universal_circuit() -> UniversalCircuit {
     let config  = CircuitConfig::standard_recursion_config();
     let mut b   = CircuitBuilder::<F, D>::new(config);
 
-    // ── Public Targets ────────────────────────────────────────────────────────
+    // ── Public Targets (D-001 v2, PI_COUNT = 21) ─────────────────────────────
     let root_t          = b.add_virtual_hash();
-    let nullifier_t     = b.add_virtual_hash();
     let claim_type_t    = b.add_virtual_target();
-    let dg1_anchor_t    = b.add_virtual_hash();
-    let valid_until_t   = b.add_virtual_target();
     let expected_nat_t  = b.add_virtual_hash();
-    let hw_binding_t    = b.add_virtual_hash(); // [NEW v5.0]
-    let revocation_id_t = b.add_virtual_hash(); // [NEW v5.0]
+    let challenge_t     = b.add_virtual_hash();
+    let scope_t         = b.add_virtual_hash();
+    let secret_t        = b.add_virtual_hash(); // private witness (28 bytes / 4x7B limbs)
+    let pseudonym_t     = b.add_virtual_hash();
 
     // ── Private Targets ───────────────────────────────────────────────────────
     let leaf_t                = b.add_virtual_hash();
@@ -210,8 +228,15 @@ fn build_universal_circuit() -> UniversalCircuit {
     let age_minus_18 = b.sub(age_t, eighteen);
     b.range_check(age_minus_18, 7);
 
-    // ── Constraint 3: Proof Expiry ────────────────────────────────────────────
-    b.range_check(valid_until_t, 32);
+    // ── Constraint 3: In-circuit Pseudonym (D-001 v2) ────────────────────────
+    // pseudonym = Poseidon(DOMAIN_TAG || holder_secret[0..4] || scope[0..4])
+    let domain_tag_c = b.constant(F::from_canonical_u64(DOMAIN_TAG_U64));
+    let mut pseudo_inputs = Vec::with_capacity(9);
+    pseudo_inputs.push(domain_tag_c);
+    pseudo_inputs.extend_from_slice(&secret_t.elements);
+    pseudo_inputs.extend_from_slice(&scope_t.elements);
+    let computed_pseudonym = b.hash_n_to_hash_no_pad::<PoseidonHash>(pseudo_inputs);
+    b.connect_hashes(computed_pseudonym, pseudonym_t);
 
         // ── Constraint 4: Nationality In-Circuit (C1 — FIXED) ────────────────────
     // (a) private preimage, (b) gated leaf opening, (c) gated expected match,
@@ -289,21 +314,20 @@ fn build_universal_circuit() -> UniversalCircuit {
     let age_enf  = b.mul(age_diff, aind);
     b.connect(age_enf, zero);
 
-    // ── Register Public Inputs ────────────────────────────────────────────────
-    b.register_public_inputs(&root_t.elements);
-    b.register_public_inputs(&nullifier_t.elements);
-    b.register_public_input(claim_type_t);
-    b.register_public_inputs(&dg1_anchor_t.elements);
-    b.register_public_input(valid_until_t);
-    b.register_public_inputs(&expected_nat_t.elements);
-    b.register_public_inputs(&hw_binding_t.elements);    // [NEW v5.0]
-    b.register_public_inputs(&revocation_id_t.elements); // [NEW v5.0]
+    // ── Register Public Inputs (exact mod pi order, PI_COUNT = 21) ───────────
+    b.register_public_inputs(&root_t.elements);          // 0..4
+    b.register_public_input(claim_type_t);               // 4
+    b.register_public_inputs(&expected_nat_t.elements);  // 5..9
+    b.register_public_inputs(&challenge_t.elements);     // 9..13
+    b.register_public_inputs(&scope_t.elements);         // 13..17
+    b.register_public_inputs(&pseudonym_t.elements);     // 17..21
 
     let data = b.build::<C>();
+    assert_eq!(data.common.num_public_inputs, pi::PI_COUNT, "inner PI_COUNT mismatch");
 
     UniversalCircuit {
-        data, root_t, nullifier_t, claim_type_t, dg1_anchor_t,
-        valid_until_t, expected_nat_t, hw_binding_t, revocation_id_t,
+        data, root_t, claim_type_t, expected_nat_t,
+        challenge_t, scope_t, secret_t, pseudonym_t,
         leaf_t, sibling_1_t, sibling_2_t, bit_0_t, bit_1_t, age_t,
         nat_claim_indicator_t: nat_indicator_bool,
         nat_value_t, nat_salt_t,
@@ -377,14 +401,17 @@ pub struct PassportData {
     pub document_number:      Option<String>,
     pub date_of_birth:        Option<String>,
     pub nationality:          Option<String>,
-    // ── 7-field wire contract (VERIFIER_SPEC §6.5) ──
+    // ── 9-field wire contract (D-001 Stage A / VERIFIER_SPEC §6.5) ──
     pub dg1_hex:              String,
     pub sod_hex:              String,
     pub claim_type:           Option<String>,
     pub verifier_domain:      Option<String>,
     pub device_rng_hex:       Option<String>,
     pub expected_nationality: Option<String>,
+    /// Reserved, unused in v7.0 (hw_binding was removed in D-001 Stage A).
     pub device_pubkey_hex:    Option<String>,
+    pub challenge_hex:        Option<String>,
+    pub holder_secret_hex:    Option<String>,
 }
 
 #[allow(dead_code)] // fields are used during tree construction but not read directly after
@@ -397,14 +424,12 @@ struct IdentityMerkleTree { leaves: [IdentityLeaf; 4], node_l: HashOut<F>, node_
 #[derive(Serialize, Deserialize, Debug)]
 pub struct ZkProofOutput {
     pub version:          String,
-    pub compressed_proof: String,   // [NEW v5.0] Much smaller proof
+    pub compressed_proof: String,
     pub root:             String,
-    pub nullifier:        String,
-    pub dg1_anchor:       String,
-    pub valid_until:      u64,
-    pub hw_binding:       String,   // [NEW v5.0]
-    pub revocation_id:    String,   // [NEW v5.0]
     pub claim:            ClaimOutput,
+    pub challenge:        String,
+    pub scope:            String,
+    pub pseudonym:        String,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -426,7 +451,7 @@ pub struct PassportProofResult {
     pub trusted:         bool,
     pub merkle_root:     String,
     pub trust_level:     String,
-    pub nullifier:       String,
+    pub pseudonym:       String,
     // [K1] Computed from actual emitted keys — Kotlin pins expected value
     pub bridge_schema_digest: String,
     pub zk_output:       Option<ZkProofOutput>,
@@ -466,11 +491,26 @@ fn generate_poseidon_salt(doc_number: &str, label: &str, device_rng: &[u8]) -> [
     [h.elements[0], h.elements[1], h.elements[2], h.elements[3]]
 }
 
-// [NEW v5.0] Nullifier using Secret (DG1 Hash) + Domain
-fn generate_domain_nullifier(dg1_hash: &[u8], domain: &str) -> HashOut<F> {
-    let mut inputs = vec![];
-    inputs.extend(bytes_to_field_elements(dg1_hash)); // Secret
-    inputs.extend(bytes_to_field_elements(domain.as_bytes()));
+/// Parses a canonical 28-byte holder secret into 4 × 7-byte Goldilocks field elements.
+fn holder_secret_to_hash_out(secret_bytes: &[u8]) -> Result<HashOut<F>> {
+    if secret_bytes.len() != 28 {
+        return Err(anyhow!("holder_secret_hex must be exactly 28 bytes (56 hex chars)"));
+    }
+    if secret_bytes.iter().all(|b| *b == 0) {
+        return Err(anyhow!("holder_secret_hex must not be all zeros"));
+    }
+    let elems = bytes_to_field_elements(secret_bytes);
+    if elems.len() != 4 {
+        return Err(anyhow!("internal error: expected 4 field limbs for 28-byte holder secret"));
+    }
+    Ok(HashOut { elements: [elems[0], elems[1], elems[2], elems[3]] })
+}
+
+fn compute_pseudonym(secret: HashOut<F>, scope: HashOut<F>) -> HashOut<F> {
+    let mut inputs = Vec::with_capacity(9);
+    inputs.push(F::from_canonical_u64(DOMAIN_TAG_U64));
+    inputs.extend_from_slice(&secret.elements);
+    inputs.extend_from_slice(&scope.elements);
     PoseidonHash::hash_no_pad(&inputs)
 }
 
@@ -583,12 +623,12 @@ fn build_merkle_tree(
 // ─────────────────────────────────────────────────────────────────────────────
 
 fn generate_zk_proof(
-    tree:      &IdentityMerkleTree,
-    claim:     &ClaimType,
-    nullifier: HashOut<F>,
-    data:      &PassportData,
-    dg1_hash:  &[u8],
-    device_pubkey: &[u8],   // [H1] pre-validated bytes (owner: prove_passport)
+    tree:          &IdentityMerkleTree,
+    claim:         &ClaimType,
+    data:          &PassportData,
+    challenge:     HashOut<F>,
+    scope:         HashOut<F>,
+    holder_secret: HashOut<F>,
 ) -> Result<(ZkProofOutput, u64)> {
     let start    = Instant::now();
     let circuits = get_circuits(); // Gets both Inner and Outer circuits
@@ -596,39 +636,21 @@ fn generate_zk_proof(
     let outer_c  = &circuits.outer;
     let mut pw   = PartialWitness::new();
 
-    let dg1_fields = bytes_to_field_elements(dg1_hash);
-    let dg1_anchor = PoseidonHash::hash_no_pad(&dg1_fields);
-
-    // [A-08/Gap2] Same trusted-clock contract as age path — rollback/unsynced
-    // device must NOT produce proofs with garbage valid_until.
-    let now         = trusted_now_secs()?;
-    let valid_until = now + PROOF_TTL_SECS;
-
     let expected_nat_hash = match (claim, data.expected_nationality.as_deref()) {
         (ClaimType::Nationality, Some(expected_nat)) => PoseidonHash::hash_no_pad(&bytes_to_field_elements(expected_nat.as_bytes())),
         _ => HashOut::ZERO,
     };
 
-    // [NEW v5.0] Hardware Binding
-    // [H1] device_pubkey arrives PRE-VALIDATED (owner: prove_passport boundary)
-    let mut hw_inputs = dg1_fields.clone();
-    hw_inputs.extend(bytes_to_field_elements(device_pubkey));
-    let hw_binding = PoseidonHash::hash_no_pad(&hw_inputs);
+    let pseudonym = compute_pseudonym(holder_secret, scope);
 
-    // [NEW v5.0] Revocation ID
-    let mut rev_inputs = dg1_fields.clone();
-    rev_inputs.extend(bytes_to_field_elements(b"REVOCATION"));
-    let revocation_id = PoseidonHash::hash_no_pad(&rev_inputs);
-
-    // ── Set Public Inputs (Inner) ─────────────────────────────────────────────
-    pw.set_hash_target(inner_c.root_t,          tree.root);
-    pw.set_hash_target(inner_c.nullifier_t,     nullifier);
-    pw.set_target(inner_c.claim_type_t,         F::from_canonical_u64(claim.to_u64()));
-    pw.set_hash_target(inner_c.dg1_anchor_t,    dg1_anchor);
-    pw.set_target(inner_c.valid_until_t,        F::from_canonical_u64(valid_until));
-    pw.set_hash_target(inner_c.expected_nat_t,  expected_nat_hash);
-    pw.set_hash_target(inner_c.hw_binding_t,    hw_binding);
-    pw.set_hash_target(inner_c.revocation_id_t, revocation_id);
+    // ── Set Public & Secret Inputs (Inner, exact mod pi order) ───────────────
+    pw.set_hash_target(inner_c.root_t,         tree.root);
+    pw.set_target(inner_c.claim_type_t,        F::from_canonical_u64(claim.to_u64()));
+    pw.set_hash_target(inner_c.expected_nat_t, expected_nat_hash);
+    pw.set_hash_target(inner_c.challenge_t,    challenge);
+    pw.set_hash_target(inner_c.scope_t,        scope);
+    pw.set_hash_target(inner_c.secret_t,       holder_secret);
+    pw.set_hash_target(inner_c.pseudonym_t,    pseudonym);
 
     // ── Set Private Inputs (Inner) ────────────────────────────────────────────
     match claim {
@@ -695,21 +717,19 @@ fn generate_zk_proof(
     outer_c.data.verify(compressed_proof.clone()).map_err(|e| anyhow!("Recursive verify failed: {}", e))?;
 
     let ms = start.elapsed().as_millis() as u64;
-    info!("✅ ZK proof v6.0 (Recursive): {}ms", ms);
+    info!("✅ Proof v7.0 (Recursive, PI_COUNT={}): {}ms", pi::PI_COUNT, ms);
 
     let output = ZkProofOutput {
         version:          PROOF_VERSION.to_string(),
-        compressed_proof: hex::encode(compressed_proof.to_bytes()), // [NEW] Shrunk proof
+        compressed_proof: hex::encode(compressed_proof.to_bytes()),
         root:             hash_out_to_hex(&tree.root),
-        nullifier:        hash_out_to_hex(&nullifier),
-        dg1_anchor:       hash_out_to_hex(&dg1_anchor),
-        valid_until,
-        hw_binding:       hash_out_to_hex(&hw_binding),
-        revocation_id:    hash_out_to_hex(&revocation_id),
         claim: ClaimOutput {
             r#type: match claim { ClaimType::IsAdult => "age".to_string(), ClaimType::Nationality => "nationality".to_string(), ClaimType::IsHuman => "human".to_string() },
             value: true,
         },
+        challenge:        hash_out_to_hex(&challenge),
+        scope:            hash_out_to_hex(&scope),
+        pseudonym:        hash_out_to_hex(&pseudonym),
     };
 
     Ok((output, ms))
@@ -769,7 +789,7 @@ fn error_result(msg: String) -> PassportProofResult {
         signature_check: "FAIL".into(), zk_proof_status: "FAIL".into(), zk_proof_ms: 0,
         trusted: false, bridge_schema_digest: String::new(),
         error_msg: msg, merkle_root: String::new(), trust_level: "NONE".into(),
-        nullifier: String::new(), zk_output: None,
+        pseudonym: String::new(), zk_output: None,
     };
     match serde_json::to_value(&res) {
         Ok(v) => res.bridge_schema_digest = bridge_schema_digest(&v),
@@ -806,7 +826,32 @@ pub fn prove_passport(mut data: PassportData) -> Result<PassportProofResult> {
         }
     }
 
-    let domain     = data.verifier_domain.as_deref().unwrap_or("unknown.domain");
+    let domain = data.verifier_domain.as_deref()
+        .filter(|d| !d.trim().is_empty())
+        .ok_or_else(|| anyhow!("verifier_domain is required (D-001 Stage A)"))?
+        .to_string();
+
+    let challenge_bytes = match data.challenge_hex.as_deref() {
+        Some(h) if !h.is_empty() => {
+            let b = hex::decode(h).map_err(|e| anyhow!("invalid challenge_hex: {e}"))?;
+            if b.len() < 16 || b.len() > 32 {
+                return Err(anyhow!("challenge_hex must be 16..=32 bytes (got {})", b.len()));
+            }
+            b
+        }
+        _ => return Err(anyhow!("challenge_hex is required (16..=32 bytes)")),
+    };
+    let challenge_hash = PoseidonHash::hash_no_pad(&bytes_to_field_elements(&challenge_bytes));
+
+    let secret_bytes = match data.holder_secret_hex.as_deref() {
+        Some(h) if !h.is_empty() => {
+            hex::decode(h).map_err(|e| anyhow!("invalid holder_secret_hex: {e}"))?
+        }
+        _ => return Err(anyhow!("holder_secret_hex is required (28 bytes / 56 hex chars)")),
+    };
+    let holder_secret = holder_secret_to_hash_out(&secret_bytes)?;
+    let scope_hash = PoseidonHash::hash_no_pad(&bytes_to_field_elements(domain.as_bytes()));
+    let pseudonym = compute_pseudonym(holder_secret, scope_hash);
 
     // [A-12] Input-size limits BEFORE decode/crypto (DoS + parser-robustness)
     if data.dg1_hex.len() > 4096 { return Err(anyhow!("dg1_hex too large")); }
@@ -908,8 +953,8 @@ pub fn prove_passport(mut data: PassportData) -> Result<PassportProofResult> {
         None => return Err(anyhow!("device_rng_hex is required (H1)")),
     };
 
-    // [H1] single validation boundary — decoded bytes flow onward as params
-    let device_pubkey = validate_device_pubkey(&data)?;
+    // [H1] single validation boundary (device_pubkey kept in wire contract for Stage A compatibility)
+    let _device_pubkey = validate_device_pubkey(&data)?;
 
     // [K2] Tree from MRZ-AUTHORITATIVE values (A-01 Phase C)
     let tree = build_merkle_tree(
@@ -920,10 +965,9 @@ pub fn prove_passport(mut data: PassportData) -> Result<PassportProofResult> {
         &mrz_parsed.nationality,
         &device_rng,
     );
-    let nullifier = generate_domain_nullifier(&dg1_hash, domain); // v5 uses DG1 Hash instead of doc#
 
     let (zk_status, zk_ms, zk_output) = if integrity_ok {
-        match generate_zk_proof(&tree, &claim_type, nullifier, &data, &dg1_hash, &device_pubkey) {
+        match generate_zk_proof(&tree, &claim_type, &data, challenge_hash, scope_hash, holder_secret) {
             Ok((out, ms)) => ("GENERATED".to_string(), ms, Some(out)),
             Err(e) => { error!("ZK err: {}", e); ("FAILED".to_string(), 0u64, None) }
         }
@@ -941,7 +985,7 @@ pub fn prove_passport(mut data: PassportData) -> Result<PassportProofResult> {
         integrity_check: if integrity_ok { "PASS".into() } else { "FAIL".into() },
         signature_check: signature_msg.to_string(), zk_proof_status: zk_status, zk_proof_ms: zk_ms,
         error_msg: String::new(), merkle_root: hash_out_to_hex(&tree.root), trust_level: trust_level.to_string(),
-        nullifier: hash_out_to_hex(&nullifier), zk_output,
+        pseudonym: hash_out_to_hex(&pseudonym), zk_output,
         bridge_schema_digest: String::new(), // computed below
     };
     // [K1] Digest over actual emitted keys (response plane anti-drift)
@@ -970,11 +1014,9 @@ pub(crate) struct PassportProofBenchSample {
 pub(crate) fn bench_passport_proof_once() -> Result<PassportProofBenchSample> {
     let data = get_simulated_passport(Some("is_adult".into()), Some("bench.local".into()));
     let dg1_bytes = hex::decode(&data.dg1_hex)?;
-    let dg1_hash = sha256_hash(&dg1_bytes);
     let (mrz_l1, mrz_l2) = mrz::extract_mrz_from_dg1(&dg1_bytes)?;
     let mrz_parsed = mrz::parse_td3(&mrz_l1, &mrz_l2)?;
     let device_rng = hex::decode(data.device_rng_hex.as_deref().ok_or_else(|| anyhow!("missing device_rng_hex"))?)?;
-    let device_pubkey = validate_device_pubkey(&data)?;
     let tree = build_merkle_tree(
         &mrz_parsed.surname,
         &mrz_parsed.given_names,
@@ -983,11 +1025,15 @@ pub(crate) fn bench_passport_proof_once() -> Result<PassportProofBenchSample> {
         &mrz_parsed.nationality,
         &device_rng,
     );
-    let nullifier = generate_domain_nullifier(&dg1_hash, "bench.local");
+    let challenge_bytes = hex::decode(data.challenge_hex.as_deref().ok_or_else(|| anyhow!("missing challenge_hex"))?)?;
+    let challenge = PoseidonHash::hash_no_pad(&bytes_to_field_elements(&challenge_bytes));
+    let scope = PoseidonHash::hash_no_pad(&bytes_to_field_elements(b"bench.local"));
+    let secret_bytes = hex::decode(data.holder_secret_hex.as_deref().ok_or_else(|| anyhow!("missing holder_secret_hex"))?)?;
+    let holder_secret = holder_secret_to_hash_out(&secret_bytes)?;
     let circuits = get_circuits();
     let inner_degree_rows = circuits.inner.data.common.degree();
     let outer_degree_rows = circuits.outer.data.common.degree();
-    let (out, total_ms) = generate_zk_proof(&tree, &ClaimType::IsAdult, nullifier, &data, &dg1_hash, &device_pubkey)?;
+    let (out, total_ms) = generate_zk_proof(&tree, &ClaimType::IsAdult, &data, challenge, scope, holder_secret)?;
     Ok(PassportProofBenchSample {
         total_ms,
         serialized_proof_bytes: out.compressed_proof.len() / 2,
@@ -1019,6 +1065,8 @@ fn get_simulated_passport(claim_type: Option<String>, domain: Option<String>) ->
         device_rng_hex: Some("a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2".into()),
         expected_nationality: Some("PAK".into()),
         device_pubkey_hex: Some("02a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2".into()),
+        challenge_hex: Some("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20".into()),
+        holder_secret_hex: Some("11223344556677889900aabbccddeeff00112233445566778899aabb".into()),
     }
 }
 
@@ -1104,7 +1152,7 @@ fn handle_req(env: &mut JNIEnv, json: Option<JString>, sim: bool, claim: Option<
         success: false, input_mode: "ERR".into(), integrity_check: "FAIL".into(), signature_check: "FAIL".into(),
         zk_proof_status: "FAIL".into(), zk_proof_ms: 0, trusted: false,
         bridge_schema_digest: String::new(), // [B5] computed below
-        error_msg: e.to_string(), merkle_root: "".into(), trust_level: "NONE".into(), nullifier: "".into(), zk_output: None,
+        error_msg: e.to_string(), merkle_root: "".into(), trust_level: "NONE".into(), pseudonym: "".into(), zk_output: None,
     });
     safe_new_string(env, serde_json::to_string(&res).unwrap_or_else(|_| "{\"error\":\"serialize failed\"}".to_string()))
 }
@@ -1652,16 +1700,16 @@ mod c1_tests {
 
         let mk_witness = |age_claim: u64| -> PartialWitness<F> {
             let mut pw = PartialWitness::new();
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+            let test_secret = HashOut { elements: [F::from_canonical_u64(1), F::from_canonical_u64(2), F::from_canonical_u64(3), F::from_canonical_u64(4)] };
+            let test_scope = HashOut::ZERO;
+            let test_pseudonym = compute_pseudonym(test_secret, test_scope);
             pw.set_hash_target(inner_c.root_t, tree.root);
-            pw.set_hash_target(inner_c.nullifier_t, HashOut::ZERO);
             pw.set_target(inner_c.claim_type_t, F::from_canonical_u64(0));
-            pw.set_hash_target(inner_c.dg1_anchor_t, HashOut::ZERO);
-            pw.set_target(inner_c.valid_until_t, F::from_canonical_u64(now + PROOF_TTL_SECS));
             pw.set_hash_target(inner_c.expected_nat_t, HashOut::ZERO);
-            pw.set_hash_target(inner_c.hw_binding_t, HashOut::ZERO);
-            pw.set_hash_target(inner_c.revocation_id_t, HashOut::ZERO);
+            pw.set_hash_target(inner_c.challenge_t, HashOut::ZERO);
+            pw.set_hash_target(inner_c.scope_t, test_scope);
+            pw.set_hash_target(inner_c.secret_t, test_secret);
+            pw.set_hash_target(inner_c.pseudonym_t, test_pseudonym);
 
             pw.set_hash_target(inner_c.leaf_t, tree.leaves[2].hash);
             pw.set_hash_target(inner_c.sibling_1_t, tree.leaves[3].hash);
@@ -1908,8 +1956,6 @@ mod c1_tests {
     // ═══════════════════════════════════════════════════════════════
 
     #[test]
-    
-    #[test]
     fn bridge_schema_digest_deterministic() {
         // [K1] Same schema => same digest (drift detection ki foundation)
         let d1 = get_simulated_passport(Some("is_adult".into()), Some("test.domain".into()));
@@ -1943,7 +1989,7 @@ mod c1_tests {
     #[test]
     fn bridge_schema_digest_matches_published_spec_value() {
         // [B3b] spec↔code binding — R5-class doc-vs-code drift ka antidote
-        const PUBLISHED_SPEC_DIGEST: &str = "e04f05fb2a29949481825e02c044bad2a49a0b390205cc28b58484983213f2b3";
+        const PUBLISHED_SPEC_DIGEST: &str = "b8c84a42310653fa61c2e9e770405a0b9c54d3b33654c1f10c5f3c14016700a1";
         let d = get_simulated_passport(Some("is_adult".into()), Some("test.domain".into()));
         let r = prove_passport(d).expect("proof ok");
         assert_eq!(r.bridge_schema_digest, PUBLISHED_SPEC_DIGEST,
@@ -2093,4 +2139,216 @@ mod c1_tests {
         assert!(mrz::parse_td3(l1_44.as_bytes(), l2.as_bytes()).is_err(), "TD3 parser must reject non-P docs");
     }
 
+}
+
+#[cfg(test)]
+mod d001_stage_a_tests {
+    use super::*;
+    use plonky2::plonk::proof::ProofWithPublicInputs;
+
+    fn sample_tree(rng: &[u8]) -> IdentityMerkleTree {
+        build_merkle_tree("KHAN", "ARSALAN", "AB1234567", "900101", "PAK", rng)
+    }
+
+    fn make_req(domain: &str, challenge_hex: &str, secret_hex: &str, rng_hex: &str) -> PassportData {
+        let mut pd = get_simulated_passport(Some("is_adult".into()), Some(domain.into()));
+        pd.challenge_hex = Some(challenge_hex.into());
+        pd.holder_secret_hex = Some(secret_hex.into());
+        pd.device_rng_hex = Some(rng_hex.into());
+        pd
+    }
+
+    fn parse_outer_pis(out: &ZkProofOutput) -> ProofWithPublicInputs<F, C, D> {
+        let circuits = get_circuits();
+        let bytes = hex::decode(&out.compressed_proof).unwrap();
+        ProofWithPublicInputs::from_bytes(bytes, &circuits.outer.data.common).unwrap()
+    }
+
+    #[test]
+    fn pi_layout_v2() {
+        let rng = [0x42u8; 32];
+        let tree = sample_tree(&rng);
+        let challenge = PoseidonHash::hash_no_pad(&bytes_to_field_elements(&[0x11u8; 16]));
+        let scope = PoseidonHash::hash_no_pad(&bytes_to_field_elements(b"a.example"));
+        let secret = holder_secret_to_hash_out(&[0x22u8; 28]).unwrap();
+        let data = make_req("a.example", &"11".repeat(16), &"22".repeat(28), &"42".repeat(32));
+
+        let (out, _) = generate_zk_proof(&tree, &ClaimType::IsAdult, &data, challenge, scope, secret).unwrap();
+        let proof = parse_outer_pis(&out);
+        assert_eq!(proof.public_inputs.len(), pi::PI_COUNT);
+
+        let dec_hash = |r: std::ops::Range<usize>| {
+            hash_out_to_hex(&HashOut { elements: proof.public_inputs[r].try_into().unwrap() })
+        };
+        assert_eq!(dec_hash(pi::ROOT), out.root);
+        assert_eq!(proof.public_inputs[pi::CLAIM_TYPE], F::from_canonical_u64(0));
+        assert_eq!(dec_hash(pi::CHALLENGE), out.challenge);
+        assert_eq!(dec_hash(pi::SCOPE), out.scope);
+        assert_eq!(dec_hash(pi::PSEUDONYM), out.pseudonym);
+    }
+
+    #[test]
+    fn pseudonym_stable_per_secret_and_scope() {
+        let secret_a = holder_secret_to_hash_out(&[0x11u8; 28]).unwrap();
+        let secret_b = holder_secret_to_hash_out(&[0x22u8; 28]).unwrap();
+        let scope_1 = PoseidonHash::hash_no_pad(&bytes_to_field_elements(b"verifier-a.example"));
+        let scope_2 = PoseidonHash::hash_no_pad(&bytes_to_field_elements(b"verifier-b.example"));
+
+        let data1 = make_req("verifier-a.example", &"aa".repeat(16), &"11".repeat(28), &"01".repeat(32));
+        let data2 = make_req("verifier-a.example", &"bb".repeat(16), &"11".repeat(28), &"02".repeat(32));
+        let (out1, _) = generate_zk_proof(&sample_tree(&[0x01; 32]), &ClaimType::IsAdult, &data1,
+            PoseidonHash::hash_no_pad(&bytes_to_field_elements(&[0xaa; 16])), scope_1, secret_a).unwrap();
+        let (out2, _) = generate_zk_proof(&sample_tree(&[0x02; 32]), &ClaimType::IsAdult, &data2,
+            PoseidonHash::hash_no_pad(&bytes_to_field_elements(&[0xbb; 16])), scope_1, secret_a).unwrap();
+        assert_eq!(out1.pseudonym, out2.pseudonym);
+
+        let (out_scope2, _) = generate_zk_proof(&sample_tree(&[0x03; 32]), &ClaimType::IsAdult, &data1,
+            PoseidonHash::hash_no_pad(&bytes_to_field_elements(&[0xaa; 16])), scope_2, secret_a).unwrap();
+        assert_ne!(out1.pseudonym, out_scope2.pseudonym);
+
+        let (out_secret2, _) = generate_zk_proof(&sample_tree(&[0x04; 32]), &ClaimType::IsAdult, &data1,
+            PoseidonHash::hash_no_pad(&bytes_to_field_elements(&[0xaa; 16])), scope_1, secret_b).unwrap();
+        assert_ne!(out1.pseudonym, out_secret2.pseudonym);
+    }
+
+    #[test]
+    fn no_stable_cross_scope_identifier() {
+        let secret = holder_secret_to_hash_out(&[0x55u8; 28]).unwrap();
+        let s1 = PoseidonHash::hash_no_pad(&bytes_to_field_elements(b"scope-1.example"));
+        let s2 = PoseidonHash::hash_no_pad(&bytes_to_field_elements(b"scope-2.example"));
+        let c1 = PoseidonHash::hash_no_pad(&bytes_to_field_elements(&[0x10; 16]));
+        let c2 = PoseidonHash::hash_no_pad(&bytes_to_field_elements(&[0x20; 16]));
+        let d1 = make_req("scope-1.example", &"10".repeat(16), &"55".repeat(28), &"aa".repeat(32));
+        let d2 = make_req("scope-2.example", &"20".repeat(16), &"55".repeat(28), &"bb".repeat(32));
+
+        let (o1, _) = generate_zk_proof(&sample_tree(&[0xaa; 32]), &ClaimType::IsAdult, &d1, c1, s1, secret).unwrap();
+        let (o2, _) = generate_zk_proof(&sample_tree(&[0xbb; 32]), &ClaimType::IsAdult, &d2, c2, s2, secret).unwrap();
+        assert_ne!(o1.root, o2.root);
+        assert_ne!(o1.challenge, o2.challenge);
+        assert_ne!(o1.scope, o2.scope);
+        assert_ne!(o1.pseudonym, o2.pseudonym);
+    }
+
+    #[test]
+    fn challenge_is_bound() {
+        let circuits = get_circuits();
+        let secret = holder_secret_to_hash_out(&[0x33u8; 28]).unwrap();
+        let scope = PoseidonHash::hash_no_pad(&bytes_to_field_elements(b"chal.example"));
+        let chal = PoseidonHash::hash_no_pad(&bytes_to_field_elements(&[0x77; 16]));
+        let data = make_req("chal.example", &"77".repeat(16), &"33".repeat(28), &"99".repeat(32));
+
+        let (out, _) = generate_zk_proof(&sample_tree(&[0x99; 32]), &ClaimType::IsAdult, &data, chal, scope, secret).unwrap();
+        let mut proof = parse_outer_pis(&out);
+        proof.public_inputs[pi::CHALLENGE.start] = proof.public_inputs[pi::CHALLENGE.start] + F::ONE;
+        assert!(circuits.outer.data.verify(proof).is_err());
+    }
+
+    #[test]
+    fn pseudonym_cannot_be_forged() {
+        let circuits = get_circuits();
+        let inner_c = &circuits.inner;
+        let tree = sample_tree(&[0x44; 32]);
+        let secret = holder_secret_to_hash_out(&[0x44u8; 28]).unwrap();
+        let scope = PoseidonHash::hash_no_pad(&bytes_to_field_elements(b"forge.example"));
+        let mut forged = compute_pseudonym(secret, scope);
+        forged.elements[0] = forged.elements[0] + F::ONE;
+
+        let mut pw = PartialWitness::new();
+        pw.set_hash_target(inner_c.root_t, tree.root);
+        pw.set_target(inner_c.claim_type_t, F::from_canonical_u64(0));
+        pw.set_hash_target(inner_c.expected_nat_t, HashOut::ZERO);
+        pw.set_hash_target(inner_c.challenge_t, HashOut::ZERO);
+        pw.set_hash_target(inner_c.scope_t, scope);
+        pw.set_hash_target(inner_c.secret_t, secret);
+        pw.set_hash_target(inner_c.pseudonym_t, forged);
+        pw.set_hash_target(inner_c.leaf_t, tree.leaves[2].hash);
+        pw.set_hash_target(inner_c.sibling_1_t, tree.leaves[3].hash);
+        pw.set_hash_target(inner_c.sibling_2_t, tree.node_l);
+        pw.set_bool_target(inner_c.bit_0_t, false);
+        pw.set_bool_target(inner_c.bit_1_t, true);
+        pw.set_target(inner_c.age_t, tree.leaves[2].value[0]);
+        pw.set_target(inner_c.age_value_t, tree.leaves[2].value[0]);
+        pw.set_hash_target(inner_c.age_salt_t, HashOut { elements: tree.leaves[2].salt });
+        pw.set_bool_target(inner_c.age_indicator_t, true);
+        pw.set_target(inner_c.nat_value_t, F::ZERO);
+        pw.set_hash_target(inner_c.nat_salt_t, HashOut::ZERO);
+        pw.set_bool_target(inner_c.nat_claim_indicator_t, false);
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            inner_c.data.prove(pw)
+        }));
+        assert!(matches!(res, Err(_) | Ok(Err(_))), "forged pseudonym must fail");
+    }
+
+    #[test]
+    fn removed_fields_absent() {
+        let out = ZkProofOutput {
+            version: PROOF_VERSION.into(), compressed_proof: "00".into(), root: "00".into(),
+            claim: ClaimOutput { r#type: "age".into(), value: true },
+            challenge: "00".into(), scope: "00".into(), pseudonym: "00".into(),
+        };
+        let v_out = serde_json::to_value(&out).unwrap();
+        const EXPECTED_V7_SCHEMA_DIGEST: &str = "b8c84a42310653fa61c2e9e770405a0b9c54d3b33654c1f10c5f3c14016700a1";
+        let res = error_result("x".into());
+        println!("NEW BRIDGE_SCHEMA_DIGEST (v7.0): {}", res.bridge_schema_digest);
+        assert_eq!(
+            res.bridge_schema_digest, EXPECTED_V7_SCHEMA_DIGEST,
+            "v7.0 BRIDGE_SCHEMA_DIGEST mismatch"
+        );
+        let v_res = serde_json::to_value(&res).unwrap();
+        for forbidden in ["nullifier", "dg1_anchor", "valid_until", "hw_binding", "revocation_id"] {
+            assert!(v_out.get(forbidden).is_none(), "ZkProofOutput leaked {forbidden}");
+            assert!(v_res.get(forbidden).is_none(), "PassportProofResult leaked {forbidden}");
+        }
+    }
+
+    #[test]
+    fn request_validation() {
+        // Positive control: a valid request succeeds.
+        let valid = get_simulated_passport(Some("is_adult".into()), Some("val.example".into()));
+        assert!(prove_passport(valid).is_ok(), "valid simulated request must succeed");
+
+        let mut pd = get_simulated_passport(Some("is_adult".into()), Some("val.example".into()));
+        pd.holder_secret_hex = None;
+        let err = prove_passport(pd).unwrap_err().to_string();
+        assert!(err.contains("holder_secret_hex is required"), "unexpected error: {err}");
+
+        let mut pd = get_simulated_passport(Some("is_adult".into()), Some("val.example".into()));
+        pd.holder_secret_hex = Some("00".repeat(28));
+        let err = prove_passport(pd).unwrap_err().to_string();
+        assert!(err.contains("must not be all zeros"), "unexpected error: {err}");
+
+        let mut pd = get_simulated_passport(Some("is_adult".into()), Some("val.example".into()));
+        pd.challenge_hex = Some("aa".repeat(15));
+        let err = prove_passport(pd).unwrap_err().to_string();
+        assert!(err.contains("challenge_hex must be 16..=32 bytes (got 15)"), "unexpected error: {err}");
+
+        let mut pd = get_simulated_passport(Some("is_adult".into()), Some("val.example".into()));
+        pd.challenge_hex = Some("aa".repeat(33));
+        let err = prove_passport(pd).unwrap_err().to_string();
+        assert!(err.contains("challenge_hex must be 16..=32 bytes (got 33)"), "unexpected error: {err}");
+
+        let mut pd = get_simulated_passport(Some("is_adult".into()), None);
+        pd.verifier_domain = None;
+        let err = prove_passport(pd).unwrap_err().to_string();
+        assert!(err.contains("verifier_domain is required"), "unexpected error: {err}");
+
+        let legacy = serde_json::json!({
+            "dg1_hex": "00", "sod_hex": "00", "unknown_legacy": true
+        });
+        let err = serde_json::from_value::<PassportData>(legacy).unwrap_err().to_string();
+        assert!(err.contains("unknown field"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn vk_pin() {
+        let circuits = get_circuits();
+        let vk_digest = hash_out_to_hex(&circuits.outer.data.verifier_only.circuit_digest);
+        println!("PINNED_OUTER_VK_DIGEST (v7.0): {}", vk_digest);
+        assert_eq!(circuits.outer.data.common.num_public_inputs, pi::PI_COUNT);
+        assert_eq!(
+            vk_digest, PINNED_OUTER_VK_DIGEST,
+            "PINNED_OUTER_VK_DIGEST is empty or drifted — update constant and VERIFIER_SPEC.md §1"
+        );
+    }
 }
